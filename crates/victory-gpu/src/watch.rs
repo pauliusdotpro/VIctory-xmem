@@ -1584,7 +1584,7 @@ fn open_touched(at: usize, make: bool) -> (usize, std::time::Duration, bool) {
     }
 }
 
-fn touched(at: usize, rip: usize) -> bool {
+fn touched(at: usize, rip: usize, write: bool) -> bool {
     let touch = |at: usize| {
         let (opened, _, made) = open_touched(at, true);
         if opened != 0 {
@@ -1593,7 +1593,11 @@ fn touched(at: usize, rip: usize) -> bool {
         }
         made
     };
-    if !touch(at) {
+    // What the access was, for the page residency (`residency::touched`).
+    crate::um::residency::fault_begins(write, crate::um::lazy::ours(rip));
+    let made = touch(at);
+    crate::um::residency::fault_ends();
+    if !made {
         return false;
     }
     crate::um::lazy::touched(rip);
@@ -2594,8 +2598,10 @@ pub fn reading(at: usize, len: usize) {
     let g = guards_timed();
     let mut made = 0;
     crate::um::lazy::each_pending(at, len, |page| {
-        made += u64::from(crate::um::lazy::materialize(page))
+        crate::um::residency::fault_begins(false, false);
+        made += u64::from(crate::um::lazy::materialize(page));
     });
+    crate::um::residency::fault_ends();
     crate::um::lazy::for_kernel(made);
     open(&g, at, at.saturating_add(len));
 }
@@ -2616,8 +2622,10 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         let mut g = guards_timed();
         let mut made = 0;
         crate::um::lazy::each_pending(at, len, |page| {
-            made += u64::from(crate::um::lazy::materialize(page))
+            crate::um::residency::fault_begins(true, true);
+            made += u64::from(crate::um::lazy::materialize(page));
         });
+        crate::um::residency::fault_ends();
         crate::um::lazy::for_kernel(made);
         open(&g, at, at.saturating_add(len));
         if len != 0 {
@@ -2675,6 +2683,8 @@ pub fn stream_completed(at: usize, len: usize) {
     }
     writing(at, len);
     crate::inplace::texture_write(at, len, "storage");
+    // New bytes: what the page residency learnt of the old is forgotten.
+    crate::um::residency::refilled(at, len);
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
@@ -2738,7 +2748,7 @@ thread_local! {
 /// we guarded opened again).
 fn came_back(at: usize, write: bool, rip: usize) -> bool {
     let there = || {
-        if crate::um::lazy::pending(at) && touched(at, rip) {
+        if crate::um::lazy::pending(at) && touched(at, rip, write) {
             return true;
         }
         if !write {
@@ -2973,7 +2983,11 @@ pub(crate) fn install() {
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
             && crate::um::lazy::pending(r.ExceptionInformation[1])
-            && touched(r.ExceptionInformation[1], r.ExceptionAddress as usize)
+            && touched(
+                r.ExceptionInformation[1],
+                r.ExceptionAddress as usize,
+                r.ExceptionInformation[0] == WRITE,
+            )
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }

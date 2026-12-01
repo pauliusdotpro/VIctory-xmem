@@ -154,37 +154,109 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// What nothing has used for this long goes whatever room the card has.
+const KEPT_MS: u64 = 600_000;
+/// The least idle time near the budget, the same in both policies.
+const URGENT_MS: u64 = 1_200;
+/// The least idle time of a host copy let go for room while the card is not
+/// near its budget ([`keeping`]).
+const KEEP_MS: u64 = 15_000;
+/// What a look lets go of while texture admission is closed under the
+/// first tier ([`vram_plan`]).
+const CLOSED_STEP: u64 = 64 << 20;
+
+/// How host copies of textures the title fills are let go for room
+/// ([`vram_keep`]): `VICTORY_TEXTURE_KEEP=old` the tiers of before
+/// (from 80 % of the budget, idle 4, 2 and 1.2 s), else the tiers with
+/// `VICTORY_TEXTURE_KEEP_MS` (1,200 to 600,000; else [`KEEP_MS`]) as the
+/// least idle time below 92 %.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Keeping {
+    Old,
+    Tiers { idle_ms: u64 },
+}
+
+fn keeping() -> Keeping {
+    static ON: OnceLock<Keeping> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_TEXTURE_KEEP").is_some_and(|v| v == "old") {
+            return Keeping::Old;
+        }
+        let idle_ms = std::env::var("VICTORY_TEXTURE_KEEP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(KEEP_MS, |ms| ms.clamp(URGENT_MS, KEPT_MS));
+        Keeping::Tiers { idle_ms }
+    })
+}
+
 /// How long host copies of textures the title fills must have been idle to
-/// be let go, in milliseconds, and how many bytes of them go at most (the
-/// longest idle first): none but those of ten minutes while what is in use
-/// of the card (`used`: without what our own blocks have free, with what is
-/// kept free for others) is under 88 % of its budget, else enough to come
-/// down to 85 %.
+/// be let go, in milliseconds, and how many bytes of them go at most in a
+/// look (the longest idle first), by what is in use of the card (`used`:
+/// with what is kept free for others) against its budget:
 ///
-/// (By those times everything idle for 2.5 s went from 75 % of the budget
-/// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
-/// 80 %, of which 13,000 were made and uploaded again.)
+/// | in use   | idle at least     | down to | at most a look |
+/// |----------|-------------------|---------|----------------|
+/// | < 84 %   | 10 min            | -       | all            |
+/// | 84-92 %  | 15 s (`_KEEP_MS`) | 82 %    | 256 MB         |
+/// | 92-96 %  | half that, 7.5 s  | 90 %    | 384 MB         |
+/// | >= 96 %  | 1.2 s             | 94 %    | 512 MB         |
+///
+/// Each tier frees down to 2 % under its own line, not further: what the
+/// next look still finds over a lower line goes by that line's longer idle
+/// time. 84 is under the line where admission stops (`resource::room`: 86 %
+/// with the free space of texture blocks taken off, 92 % all of it), so while
+/// it is closed there is always a tier that lets go of the oldest; with
+/// nothing idle that long new textures wait (shown blurred or not at all)
+/// until something is. From 92 % admission is closed: what grows there is
+/// render targets and buffers, and 96 % keeps the old short time so the card
+/// is not pushed past its budget (on Linux the kernel then moves the least
+/// recently used buffers to the PC's memory: slow, not fatal).
+///
+/// The old tiers (`VICTORY_TEXTURE_KEEP=old`) freed from 80 % what was idle
+/// 4 s down to 76 %, from 86 % idle 2 s down to 78 %, from 92 % idle 1.2 s
+/// down to 80 %. At 89 % of 15,174 MB that let go of what was on screen two
+/// seconds before: in six minutes 84,223 host copies (8,069 MB) went and
+/// 66,724 were made and uploaded again; turning the camera in place detiled
+/// and uploaded 15-24 MB a frame against 3-6 MB standing, 23-31 fps against
+/// 40. A turn takes a few seconds; 15 s is several of them.
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
-    const KEPT_MS: u64 = 600_000;
-    const GENTLE_MS: u64 = 4_000;
-    const ACTIVE_MS: u64 = 2_000;
-    const URGENT_MS: u64 = 1_200;
-    const GENTLE_CAP: u64 = 192 << 20;
-    const ACTIVE_CAP: u64 = 384 << 20;
-    const URGENT_CAP: u64 = 512 << 20;
+    keep_with(keeping(), budget, used)
+}
+
+fn keep_with(keeping: Keeping, budget: u64, used: u64) -> (u64, u64) {
     if budget == 0 {
         return (5_000, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(80) {
-        (KEPT_MS, u64::MAX)
-    } else if used < share(86) {
-        (GENTLE_MS, (used - share(76)).min(GENTLE_CAP))
-    } else if used < share(92) {
-        (ACTIVE_MS, (used - share(78)).min(ACTIVE_CAP))
-    } else {
-        (URGENT_MS, (used - share(80)).min(URGENT_CAP))
-    }
+    let Keeping::Tiers { idle_ms } = keeping else {
+        const GENTLE_MS: u64 = 4_000;
+        const ACTIVE_MS: u64 = 2_000;
+        const GENTLE_CAP: u64 = 192 << 20;
+        const ACTIVE_CAP: u64 = 384 << 20;
+        const URGENT_CAP: u64 = 512 << 20;
+        return if used < share(80) {
+            (KEPT_MS, u64::MAX)
+        } else if used < share(86) {
+            (GENTLE_MS, (used - share(76)).min(GENTLE_CAP))
+        } else if used < share(92) {
+            (ACTIVE_MS, (used - share(78)).min(ACTIVE_CAP))
+        } else {
+            (URGENT_MS, (used - share(80)).min(URGENT_CAP))
+        };
+    };
+    // From, least idle, down to, at most a look; the highest first.
+    let tiers = [
+        (96, URGENT_MS, 94, 512 << 20),
+        (92, (idle_ms / 2).max(URGENT_MS), 90, 384 << 20),
+        (84, idle_ms, 82, 256 << 20),
+    ];
+    tiers
+        .into_iter()
+        .find(|&(from, ..)| used >= share(from))
+        .map_or((KEPT_MS, u64::MAX), |(_, idle, to, cap)| {
+            (idle, (used - share(to)).min(cap))
+        })
 }
 
 pub(crate) struct Keep {
@@ -193,6 +265,17 @@ pub(crate) struct Keep {
     pub(crate) room: u64,
 }
 
+/// [`vram_keep`] for one look of `resource::let_go_idle`: `back`, the bytes
+/// to free by emptying texture blocks, by what is in use less what is on its
+/// way back (`coming_back`); `room`, those to free from the rest, by all in
+/// use while admission is closed (`!open`), else net of the blocks' free
+/// space. `kept`: what is kept free for render targets.
+///
+/// Admission closed under the first tier (its lines lowered by
+/// `VICTORY_TEXTURE_ROOM_PERCENT` or `_CAP_PERCENT`, or memory let go not
+/// back yet): [`CLOSED_STEP`] a look of what is idle the first tier's time,
+/// so that waiting textures get room from the oldest and never wait on
+/// textures kept for ten minutes. (The old tiers did not.)
 pub(crate) fn vram_plan(
     budget: u64,
     used: u64,
@@ -201,9 +284,31 @@ pub(crate) fn vram_plan(
     free: u64,
     open: bool,
 ) -> Keep {
+    plan_with(keeping(), budget, used, kept, coming_back, free, open)
+}
+
+fn plan_with(
+    keeping: Keeping,
+    budget: u64,
+    used: u64,
+    kept: u64,
+    coming_back: u64,
+    free: u64,
+    open: bool,
+) -> Keep {
+    let vram_keep = |used: u64| keep_with(keeping, budget, used);
     let settled = used.saturating_sub(coming_back);
-    let (idle_ms, back) = vram_keep(budget, settled + kept);
+    let (idle_ms, back) = vram_keep(settled + kept);
     if back == u64::MAX {
+        if let (false, Keeping::Tiers { idle_ms }) = (open, keeping)
+            && budget != 0
+        {
+            return Keep {
+                idle_ms,
+                back: 0,
+                room: CLOSED_STEP,
+            };
+        }
         return Keep {
             idle_ms,
             back: 0,
@@ -211,14 +316,14 @@ pub(crate) fn vram_plan(
         };
     }
     if !open {
-        let (idle_ms, room) = vram_keep(budget, used + kept);
+        let (idle_ms, room) = vram_keep(used + kept);
         return Keep {
             idle_ms,
             back,
             room,
         };
     }
-    let room = match vram_keep(budget, settled.saturating_sub(free) + kept) {
+    let room = match vram_keep(settled.saturating_sub(free) + kept) {
         (_, u64::MAX) => 0,
         (_, room) => room,
     };
@@ -319,6 +424,19 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+}
+
+/// Whether the sweep made behind flights settles them first
+/// (`VICTORY_SWEEP_SETTLE=1`; off by default). Settling ran the card empty every
+/// 1.5 s and that frame doubled: on a walk (zocram4cc), 214 frames of 50 ms or
+/// more in 5 minutes instead of 71, 2 of 100 ms or more instead of 0. What the
+/// sweep lets go of does not need it: a list holds what it uses (host copies,
+/// staging, the COM references [`references`] counts) until it is reset, which
+/// is after its last submission has landed, and the rest is retired past the
+/// submissions running ([`retire`]). (5 minutes walking, no device lost.)
+fn sweep_settles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP_SETTLE").is_some_and(|v| v == "1"))
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -709,6 +827,35 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 #[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
+}
+
+/// Waits until the host's submission `number` has run on the card (0: none
+/// to wait for); at most two seconds. For frame generation presented by us,
+/// which must not record over work of the library's still to run
+/// ([`crate::framegen::direct::gate`]) nor reuse a slot the card still
+/// reads. (Claude Opus 5.5, CGBJ-067.) `false` if the wait failed or timed
+/// out or the device is gone (its fence reads `u64::MAX`).
+pub(crate) fn wait_submission_ok(number: u64) -> bool {
+    let Some(host) = host() else { return false };
+    if number == 0 {
+        return true;
+    }
+    // SAFETY: the host's fence; an event of our own, closed after.
+    unsafe {
+        let done = host.fence.GetCompletedValue();
+        if done == u64::MAX {
+            return false;
+        }
+        if done >= number {
+            return true;
+        }
+        let Ok(event) = CreateEventW(None, false, false, None) else { return false };
+        let waited = host.fence.SetEventOnCompletion(number, event).is_ok()
+            && WaitForSingleObject(event, 2000) == windows::Win32::Foundation::WAIT_OBJECT_0;
+        let _ = windows::Win32::Foundation::CloseHandle(event);
+        let done = host.fence.GetCompletedValue();
+        waited && done != u64::MAX && done >= number
+    }
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -1252,6 +1399,9 @@ struct Pooled {
     list: ID3D12GraphicsCommandList,
     fence: u64,
     sent: u64,
+    /// The ring slices and checks of the detile it recorded
+    /// (`crate::detile`), told its fence value when it is sent.
+    detile: Option<crate::detile::Held>,
 }
 
 static PRELUDE_POOL: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
@@ -1285,6 +1435,7 @@ fn take_prelude(host: &Host) -> Option<Pooled> {
         list,
         fence: 0,
         sent: 0,
+        detile: None,
     })
 }
 
@@ -1301,10 +1452,15 @@ fn preludes_sent(sent: Vec<Pooled>, fence: u64, completed: u64) {
             .take_while(|p| p.fence <= completed && now.saturating_sub(p.sent) > idle)
             .count();
         let gone = pool.drain(..n).collect();
-        pool.extend(sent.into_iter().map(|p| Pooled {
-            fence,
-            sent: now,
-            ..p
+        pool.extend(sent.into_iter().map(|mut p| {
+            if let Some(held) = p.detile.take() {
+                crate::detile::sent(held, fence);
+            }
+            Pooled {
+                fence,
+                sent: now,
+                ..p
+            }
         }));
         gone
     };
@@ -3208,6 +3364,8 @@ pub(crate) mod image_fence;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 pub mod node_test;
+// Claude Opus 5.5, CGBJ-067: frame generation presented by a thread of ours.
+mod fgdirect;
 mod panel;
 mod place;
 pub(crate) mod rec;
@@ -4007,17 +4165,19 @@ impl Host {
         stage.next("submit: the sweep");
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
+        // of is named by no list (behind flights it runs once every 1.5 s
+        // all the same, [`sweep_settles`]).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(WHY_SYNC);
+            // with nothing in the air: the sweep runs with flights in the
+            // air (with `VICTORY_SWEEP_SETTLE=1` one is made for it).
+            if sweep_settles() {
+                self.settle(WHY_SYNC);
+            }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -5108,12 +5268,36 @@ impl HostList {
         } else {
             Vec::new()
         };
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && arena.is_empty() {
+        // (The card's probes of title memory, `crate::detile::probe`, go
+        // into the next prelude recorded.)
+        let detiling = crate::detile::on();
+        if barriers.is_empty()
+            && syncs.is_empty()
+            && uploads.is_empty()
+            && arena.is_empty()
+            && !(detiling && crate::detile::probes_waiting())
+        {
             return None;
         }
+        // Fills detiled on the card (`crate::detile`): each upload's place
+        // in the ring, or `None` for its staging buffer (what the card
+        // cannot take now is detiled into that here).
+        let mut detiled = crate::detile::Work::default();
+        let ring = if detiling {
+            let from: Vec<Option<u64>> = uploads
+                .iter()
+                .map(|(upload, _)| upload.card_source(&mut detiled))
+                .collect();
+            crate::detile::ring()
+                .filter(|_| !detiled.is_empty())
+                .map(|ring| (ring, from))
+        } else {
+            None
+        };
+        let mut held = None;
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
-        let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList| unsafe {
+        let mut record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList| unsafe {
             list.Reset(allocator, None).and_then(|()| {
                 {
                     #[cfg(feature = "diagnostics")]
@@ -5131,14 +5315,25 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 crate::memory::card::record(self, list, &arena);
+                // The card's probes and detiles, ahead of the copies that read
+                // them.
+                if detiling {
+                    held = crate::detile::record(list, std::mem::take(&mut detiled));
+                }
                 {
                     #[cfg(feature = "diagnostics")]
                     let _port = (!uploads.is_empty())
                         .then(|| rtstamps::port(|| list, "port: texture uploads"))
                         .flatten();
-                    for (upload, (_, levels)) in uploads {
-                        upload.record(list, *levels);
+                    for (i, (upload, (_, levels))) in uploads.iter().enumerate() {
+                        let from = ring
+                            .as_ref()
+                            .and_then(|(ring, from)| Some((ring, from[i]?)));
+                        upload.record(list, *levels, from);
                     }
+                }
+                if held.as_ref().is_some_and(crate::detile::Held::uses_ring) {
+                    crate::detile::record_after(list);
                 }
                 if !barriers.is_empty() {
                     #[cfg(feature = "diagnostics")]
@@ -5155,6 +5350,8 @@ impl HostList {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         let out = taken.list.cast().ok();
+        let mut taken = taken;
+        taken.detile = held;
         pooled.push(taken);
         out
     }
@@ -6799,6 +6996,7 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.
         if len >= 64 && crate::um::touches_card(src as usize, len) {
+            crate::um::residency::read_through(src as usize, len);
             let whole = unsafe { crate::safecopy::read_wc(dst, src, len) };
             if whole {
                 crate::um::VRAM_READ.fetch_add(len as u64, Ordering::Relaxed);
@@ -6981,6 +7179,11 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// The swap chain is AMD's frame generation one ([`crate::framegen`]).
+    framegen: bool,
+    /// Frames made by AMD's frame generation, presented by a thread of ours
+    /// (`VICTORY_FRAMEGEN_DIRECT=1`, [`fgdirect`]); made at the first present.
+    direct: Option<fgdirect::Direct>,
 }
 
 /// The frame rate, shown in the window's caption every second and logged every
@@ -7024,6 +7227,9 @@ struct Meter {
     logged: crate::clock::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// The last present, and the time between presents since the last 5-second line (ms).
+    presented: Option<std::time::Instant>,
+    times: Vec<f32>,
 }
 
 impl Meter {
@@ -7038,6 +7244,8 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            presented: None,
+            times: Vec::new(),
         }
     }
 
@@ -7068,6 +7276,10 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        let now = std::time::Instant::now();
+        if let Some(last) = self.presented.replace(now) {
+            self.times.push(now.duration_since(last).as_secs_f32() * 1e3);
+        }
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -7097,6 +7309,11 @@ impl Meter {
         } else {
             0.0
         };
+        let mut times = if five {
+            std::mem::take(&mut self.times)
+        } else {
+            Vec::new()
+        };
         meter_lines(move || {
             // Of a frame, ms preparing submissions and ms waiting for the GPU.
             let [cpu, gpu] = [0, 1]
@@ -7106,6 +7323,7 @@ impl Meter {
                 PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
             });
             let dropped = crate::draw::take_dropped() as f64 / frames;
+            let drop_counts = crate::pipeline::drop_counts();
             let indirect = crate::list::take_indirect() as f64 / frames;
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -7247,14 +7465,19 @@ impl Meter {
                 let [blocks, draining, leaving, gone, refilled] = crate::pool::drains();
                 let [emptied, emptied_bytes, aged, aged_bytes, idle_bytes] =
                     [0, 1, 2, 3, 4].map(|i| crate::resource::LET_GO_FOR[i].load(Ordering::Relaxed));
+                let [in_holes, no_hole] = crate::pool::in_holes();
                 tracing::info!(
                     "texture blocks: {blocks} alive, {draining} being emptied ({leaving} of them with nothing left but what \
                          the card still runs), {gone} given back to the card since the start, {refilled} taken into use again for \
                          want of room elsewhere; host copies let go since the start: {emptied} to empty blocks ({} MB), \
-                         {aged} for room or age ({} MB); {} MB of host copies nothing showed at the last look under pressure",
+                         {aged} for room or age ({} MB); {} MB of host copies nothing showed at the last look under pressure; \
+                         without room, since the start {in_holes} textures put in free space of blocks already made, {no_hole} \
+                         found none; room line {}% of the budget, {}% with texture blocks' free space taken off",
                     emptied_bytes >> 20,
                     aged_bytes >> 20,
-                    idle_bytes >> 20
+                    idle_bytes >> 20,
+                    crate::resource::room_cap_percent(),
+                    crate::resource::room_percent()
                 );
             }
             {
@@ -7319,6 +7542,43 @@ impl Meter {
                 heap_buffer_ms = crate::two(picked_ms),
                 "frame"
             );
+            {
+                // Dropped draws by reason, a frame, over the same frames as `dropped`.
+                let per = |i: usize| crate::two(drop_counts[i].1 as f64 / frames);
+                tracing::info!(
+                    target: "stats",
+                    untranslated = per(0),
+                    root_signature_refused = per(1),
+                    pipeline_refused = per(2),
+                    out_of_memory_retry = per(3),
+                    warm_bad = per(4),
+                    not_ready = per(5),
+                    unsupported = per(6),
+                    no_table_slots = per(7),
+                    other = per(8),
+                    "dropped"
+                );
+            }
+            // Per frame over the 5 s, which the averages above hide: the
+            // hitches (zocram4cc). The title's frames only: with frame
+            // generation the times between frames handed to it (presented
+            // by us: to the presenting thread), made frames not counted;
+            // what was shown is frame generation's own line.
+            if !times.is_empty() {
+                times.sort_by(f32::total_cmp);
+                let at = |q: f64| times[((times.len() as f64 * q) as usize).min(times.len() - 1)];
+                tracing::info!(
+                    "frame times over the line{}: {} frames, p50 {:.1} ms, p90 {:.1}, p99 {:.1}, most {:.1}; {} of 50 ms or more, {} of 100 ms or more",
+                    if crate::framegen::on() { " (real frames; frame generation's made frames not in it)" } else { "" },
+                    times.len(),
+                    at(0.5),
+                    at(0.9),
+                    at(0.99),
+                    times[times.len() - 1],
+                    times.iter().filter(|&&t| t >= 50.0).count(),
+                    times.iter().filter(|&&t| t >= 100.0).count()
+                );
+            }
             let native =
                 [0, 1, 2].map(|i| crate::device::NATIVE_COMPUTE[i].load(Ordering::Relaxed));
             let graphics =
@@ -7498,9 +7758,12 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
+            // The presenting thread of frame generation (direct) stops first.
+            p.direct = None;
+            let buffers = if crate::framegen::direct::on() { fgdirect::BUFFERS_DIRECT } else { BUFFERS };
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(buffers, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
             };
             match resized {
                 Ok(()) => {
@@ -7515,6 +7778,11 @@ impl Host {
                         frame,
                         "the swap chain's buffers were made again for another size or format"
                     );
+                    if p.framegen || crate::framegen::direct::on() {
+                        // A frame generation context is made for one size: let
+                        // go, made again at the next prepare.
+                        crate::framegen::display(width, height, format.0);
+                    }
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
@@ -7534,6 +7802,18 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        // Frame generation presented by us: the frame goes to the presenting
+        // thread, which alone presents ([`fgdirect`]); with two planes the
+        // frame is made from the base plane and the interface laid over both.
+        if crate::framegen::direct::on() {
+            if self.present_direct(p, texture, state, planes, (width, height), format) {
+                p.panel.frame(p.meter.line_due());
+                p.meter.record_present(p.hwnd, windows::Win32::Foundation::S_OK);
+                return Some(false);
+            }
+            // Presented here: the presenting thread must not present too.
+            p.direct = None;
+        }
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -7739,7 +8019,16 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            // Frame generation: the frame is interpolated from the one
+            // before it when an upscale prepared it.
+            if p.framegen {
+                crate::framegen::before_present();
+            }
+            let sync = if p.framegen { crate::framegen::sync_interval() } else { 0 };
+            let status = p.swap_chain.Present(sync, DXGI_PRESENT(0));
+            if p.framegen {
+                crate::framegen::after_present(p.swap_chain.GetLastPresentCount().ok());
+            }
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -7779,13 +8068,32 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: if crate::framegen::direct::on() { fgdirect::BUFFERS_DIRECT } else { BUFFERS },
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // AMD's frame generation swap chain in place of the window's,
+            // when asked for (VICTORY_FRAMEGEN=1) and not presented by us
+            // (VICTORY_FRAMEGEN_DIRECT=1).
+            let made = if crate::framegen::on() && !crate::framegen::direct::on() {
+                crate::framegen::swap_chain(hwnd, &desc, &factory, &self.queue)
+            } else {
+                None
+            };
+            let framegen = made.is_some();
+            let swap_chain = match made {
+                Some(chain) => chain,
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
+            if framegen || crate::framegen::direct::on() {
+                crate::framegen::display(width, height, format.0);
+            }
+            if crate::framegen::direct::on() {
+                crate::framegen::direct::ACTIVE.store(true, Ordering::Release);
+                tracing::info!("frame generation (direct): frames are made by AMD's context and presented by a thread of ours");
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -7801,6 +8109,8 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                framegen,
+                direct: None,
             })
         }
     }
@@ -7853,7 +8163,33 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// `VICTORY_VRAM_BUDGET_MB`: the card's memory every budget-led choice
+/// (texture room, spare blocks, staging, mip caps) counts on, in place of
+/// the budget the system reports, above or below it. Unset: the system's.
+/// The system's budget is the card less what other programs hold; above it,
+/// new memory makes the kernel move buffers to the PC's memory, the least
+/// recently used first, whosever they are, unless the title's cgroup is
+/// protected (`dmem.low`, which a foreground booster sets for the focused
+/// window's scope).
+fn vram_budget() -> Option<u64> {
+    static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 1024)
+            .map(|mb| mb << 20)
+    })
+}
+
 impl Host {
+    /// The last value the card reached on the host queue's fence: every
+    /// submission signalled at or below it has run.
+    pub(crate) fn completed(&self) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
@@ -7893,7 +8229,7 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([
-            own.Budget,
+            vram_budget().unwrap_or(own.Budget),
             own.CurrentUsage,
             shared.Budget,
             shared.CurrentUsage,
@@ -8695,9 +9031,11 @@ mod batch {
         );
     }
 
+    /// `VICTORY_TEXTURE_KEEP=old`: the tiers as they were.
     #[test]
-    fn textures_are_kept_while_the_card_has_room() {
-        use super::vram_keep;
+    fn vram_old_tiers_under_the_switch() {
+        use super::{Keeping, keep_with};
+        let vram_keep = |budget, used| keep_with(Keeping::Old, budget, used);
         let gib = 1 << 30;
         assert_eq!(vram_keep(100 * gib, 79 * gib).0, 600_000);
         // Past 80%: gentle/active/urgent capped sweeps below the admission line.
@@ -8705,6 +9043,99 @@ mod batch {
         assert_eq!(vram_keep(100 * gib, 88 * gib), (2_000, 384 << 20));
         assert_eq!(vram_keep(100 * gib, 95 * gib), (1_200, 512 << 20));
         assert_eq!(vram_keep(0, 7).0, 5_000);
+        // Down to 76/78/80 % when under the cap.
+        let budget = 100 * (16 << 20);
+        let share = |p: u64| p * (16 << 20);
+        assert_eq!(vram_keep(budget, share(81)), (4_000, share(5)));
+        assert_eq!(vram_keep(budget, share(87)), (2_000, share(9)));
+        assert_eq!(vram_keep(budget, share(93)), (1_200, share(13)));
+    }
+
+    /// What was used within the least idle time stays up to 92 %; each tier
+    /// frees to 2 % under its line, at most its cap a look.
+    #[test]
+    fn vram_tiers_keep_what_was_used_lately() {
+        use super::{Keeping, keep_with};
+        let tiers = Keeping::Tiers { idle_ms: 15_000 };
+        let vram_keep = |budget, used| keep_with(tiers, budget, used);
+        let gib = 1 << 30;
+        // The camera turned at 80 and 83 %: nothing used in ten minutes goes.
+        assert_eq!(vram_keep(100 * gib, 80 * gib), (600_000, u64::MAX));
+        assert_eq!(vram_keep(100 * gib, 84 * gib - 1), (600_000, u64::MAX));
+        // Caps.
+        assert_eq!(vram_keep(100 * gib, 89 * gib), (15_000, 256 << 20));
+        assert_eq!(vram_keep(100 * gib, 94 * gib), (7_500, 384 << 20));
+        assert_eq!(vram_keep(100 * gib, 99 * gib), (1_200, 512 << 20));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_200, 512 << 20));
+        // Down to 2 % under the line that was crossed, not further.
+        let budget = 100 * (16 << 20);
+        let share = |p: u64| p * (16 << 20);
+        assert_eq!(vram_keep(budget, share(84)), (15_000, share(2)));
+        assert_eq!(
+            vram_keep(budget, share(91)),
+            (15_000, share(9).min(256 << 20))
+        );
+        assert_eq!(vram_keep(budget, share(92)), (7_500, share(2)));
+        assert_eq!(vram_keep(budget, share(96)), (1_200, share(2)));
+        assert_eq!(vram_keep(budget, share(97)), (1_200, share(3)));
+        // The 15,174 MB card at 89 %: 15 s, 256 MB a look.
+        let budget = 15_174 << 20;
+        assert_eq!(vram_keep(budget, budget / 100 * 89), (15_000, 256 << 20));
+        assert_eq!(vram_keep(0, 7).0, 5_000);
+    }
+
+    /// `VICTORY_TEXTURE_KEEP_MS`: the time of the first tier, half of it the
+    /// second's; the last keeps 1.2 s.
+    #[test]
+    fn vram_keep_ms_sets_the_least_idle_time() {
+        use super::{Keeping, keep_with};
+        let gib = 1 << 30;
+        let at = |idle_ms, used| keep_with(Keeping::Tiers { idle_ms }, 100 * gib, used * gib).0;
+        assert_eq!(
+            (at(60_000, 85), at(60_000, 93), at(60_000, 97)),
+            (60_000, 30_000, 1_200)
+        );
+        assert_eq!(
+            (at(1_200, 85), at(1_200, 93), at(1_200, 97)),
+            (1_200, 1_200, 1_200)
+        );
+        assert_eq!((at(2_000, 85), at(2_000, 93)), (2_000, 1_200));
+    }
+
+    /// Wherever admission (`resource::room`, 86 % net of the blocks' free
+    /// space, 92 % all) is closed, a look frees something from the oldest,
+    /// by an idle time no longer than the first tier's.
+    #[test]
+    fn vram_plan_frees_while_admission_is_closed() {
+        use super::{CLOSED_STEP, Keeping, plan_with};
+        let tiers = Keeping::Tiers { idle_ms: 15_000 };
+        let unit: u64 = 16 << 20;
+        let budget = 100 * unit;
+        let share = |p: u64| p * unit;
+        // Open, under the first tier: ten minutes, nothing counted.
+        let k = plan_with(tiers, budget, share(80), 0, 0, 0, true);
+        assert_eq!((k.idle_ms, k.back, k.room), (600_000, 0, u64::MAX));
+        // Closed by default lines (86 % net): in the first tier already.
+        let k = plan_with(tiers, budget, share(87), 0, 0, share(1), false);
+        assert_eq!((k.idle_ms, k.back, k.room), (15_000, share(5), share(5)));
+        // Open at 87 % with 3 % free in blocks: blocks first, no room asked.
+        let k = plan_with(tiers, budget, share(87), 0, 0, share(4), true);
+        assert_eq!((k.idle_ms, k.back, k.room), (15_000, share(5), 0));
+        // Closed under 84 % (lines lowered, or memory on its way back):
+        // a step a look of what is idle 15 s, never the ten minutes.
+        let k = plan_with(tiers, budget, share(83), 0, share(10), 0, false);
+        assert_eq!((k.idle_ms, k.back, k.room), (15_000, 0, CLOSED_STEP));
+        let k = plan_with(tiers, budget, share(70), 0, 0, 0, false);
+        assert_eq!((k.idle_ms, k.room), (15_000, CLOSED_STEP));
+        // Closed at 97 % all in use: the urgent tier.
+        let k = plan_with(tiers, budget, share(97), 0, 0, 0, false);
+        assert_eq!((k.idle_ms, k.back, k.room), (1_200, share(3), share(3)));
+        // What is kept for render targets counts as used.
+        let k = plan_with(tiers, budget, share(80), share(13), 0, 0, false);
+        assert_eq!((k.idle_ms, k.room), (7_500, share(3)));
+        // The old tiers waited on ten minutes there.
+        let k = plan_with(Keeping::Old, budget, share(70), 0, 0, 0, false);
+        assert_eq!((k.idle_ms, k.room), (600_000, u64::MAX));
     }
 
     #[test]

@@ -988,6 +988,17 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
+    // Unmapping where nothing is mapped changes nothing (`bind::apply` does
+    // no work for it either): not even the GPU side's lock is taken.
+    if pages.is_none()
+        && base % PAGE == 0
+        && n != 0
+        && bind::skip_on()
+        && bind::none_mapped(&physical, base, n)
+    {
+        bind::unmapped_nothing();
+        return address;
+    }
     let _changing = victory_gpu::title_memory_remapping();
     if base % PAGE != 0 || n == 0 {
         tracing::warn!(

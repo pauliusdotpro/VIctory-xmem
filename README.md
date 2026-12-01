@@ -40,8 +40,24 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
+| `VICTORY_UPSCALER=7 VICTORY_FFX_SCALE=0.75 VICTORY_FFX_HOST=1` | The title upscales with FidelityFX, served by the PC's FSR 4.1.2 (3.1 on cards without it), from 0.75 of the output, after `./setup.sh fsr4` |
+| `VICTORY_FRAMEGEN=1 VICTORY_FRAMEGEN_DIRECT=1` | AMD frame generation, one made frame between two real ones, shown by a thread of ours. With the `VICTORY_UPSCALER=7` line above (made from its depth and motion vectors), after `./setup.sh fsr4`. Adds about half a frame of delay; after a frame over 2 s it pauses until frames come steadily again. Off by default |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `MUTE=1` | No sound |
+| `CPUS=0-15` | Only these processors (a `taskset` list): the fast cores of a processor with two kinds |
+| `VICTORY_TITLE_AFFINITY=keep` | The title's threads on the processors it asks for by number (`fast`: mapped onto the fastest first). Default: left to the scheduler |
+| `VICTORY_DSTORAGE_CACHE_MB=2048` | Up to this many MiB of decoded asset reads kept and copied again when asked again (about 6,700 a second while the camera turns). Off by default (`0`) |
+| `VICTORY_SWEEP_SETTLE=1` | The sweep of idle host objects first waits until the card has run everything sent, as before (the card runs empty every 1.5 s, a long frame each time). Off by default |
+| `VICTORY_TEXTURE_KEEP_MS=15000` | A texture's card copy is let go for room only after this many ms unused, from 84 % of the card's budget (half of it from 92 %, 1.2 s from 96 %), and only down to 2 % under that line. `VICTORY_TEXTURE_KEEP=old`: the tiers before (from 80 %, after 4, 2 and 1.2 s) |
+
+`./run.sh warm-all` makes the pipelines of everything the title ever created, not only
+those earlier runs drew with: half an hour once, and no pipeline compiled in play.
+
+### SteamOS
+
+Build and run in a distrobox container (the system partition is read-only): an Arch one
+named `victory` with the tools `setup.sh` names, `wine`, and `sdl2-compat` for pads.
+`tools/steamos/play.sh` is the target of a Steam shortcut ("Add a Non-Steam Game").
 
 ## Patches
 

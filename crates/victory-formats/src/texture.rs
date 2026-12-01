@@ -853,6 +853,212 @@ impl Layout {
         }
         Ok(())
     }
+
+    /// The runs [`Layout::detile`] of mip `mip` of array slice `slice` (3D:
+    /// every depth slice, `slice` 0) copies into rows `row_pitch` bytes
+    /// apart and depth slices `depth_pitch` apart, as a [`CopyTable`]: the
+    /// same checks as the detile and the same bytes to the same places, for
+    /// another copier (the card's, `victory-gpu`'s `detile`). After
+    /// skornuta's `Layout::copy_table` (victory-memory-stack patch 0001,
+    /// from fxceless's fork), on this module's row and column split.
+    pub fn copy_table(
+        &self,
+        mip: u32,
+        slice: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<CopyTable, Error> {
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let depth = m.depth;
+        let first = if self.desc.dimension == Dimension::Tex3d {
+            if slice != 0 {
+                return Err(Error::Invalid);
+            }
+            0
+        } else {
+            slice
+        };
+        if first >= self.slices {
+            return Err(Error::Invalid);
+        }
+        if !self.addressable() {
+            return Err(Error::Unsupported);
+        }
+        let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let slice_bytes = (m.height as usize - 1)
+            .checked_mul(row_pitch)
+            .and_then(|offset| offset.checked_add(bytes))
+            .ok_or(Error::TooSmall)?;
+        if depth > 1 && depth_pitch < slice_bytes {
+            return Err(Error::TooSmall);
+        }
+        let need = (depth as usize - 1)
+            .checked_mul(depth_pitch)
+            .and_then(|offset| offset.checked_add(slice_bytes))
+            .ok_or(Error::TooSmall)?;
+        if row_pitch < bytes || u32::try_from(bytes).is_err() {
+            return Err(Error::TooSmall);
+        }
+        let run = |tiled: usize, linear: usize, len: usize| CopyRun {
+            tiled: tiled as u64,
+            linear: linear as u32,
+            len: len as u32,
+        };
+        let mut runs = Vec::new();
+        let mut rows = Vec::with_capacity(depth as usize * m.height as usize);
+        let linear_row =
+            |z: u32, y: u32| (z as usize * depth_pitch + y as usize * row_pitch) as u64;
+        let Some(flips) = &self.flips else {
+            // Linear: one run a row.
+            runs.push(run(0, 0, bytes));
+            for z in 0..depth {
+                let (s, _) = self.split(first + z);
+                let base = u64::from(s) * self.slice_size + m.offset;
+                for y in 0..m.height {
+                    let tiled = base + u64::from(y) * u64::from(m.pitch) * n as u64;
+                    rows.push(CopyRow {
+                        tiled,
+                        xor: 0,
+                        linear: linear_row(z, y),
+                    });
+                }
+            }
+            return Ok(CopyTable {
+                runs,
+                rows,
+                tiled_bytes: self.bytes_from(mip),
+                linear_bytes: need as u64,
+            });
+        };
+        // The runs as `walk` finds them: the same on every row.
+        let mut first_linear = 0;
+        let mut first_tiled = self.column(flips, m, 0) as usize;
+        for x in 1..m.width {
+            let offset = self.column(flips, m, x) as usize;
+            let at = x as usize * n;
+            if offset != first_tiled + (at - first_linear) {
+                runs.push(run(first_tiled, first_linear, at - first_linear));
+                first_tiled = offset;
+                first_linear = at;
+            }
+        }
+        runs.push(run(first_tiled, first_linear, bytes - first_linear));
+        let columns = flips[0].iter().fold(0, |a, &f| a | f);
+        for z in 0..depth {
+            let (s, _) = self.split(first + z);
+            let base = u64::from(s) * self.slice_size + m.offset;
+            for y in 0..m.height {
+                let (row, xor) = self.row(flips, m, y, first + z);
+                // Bits no column sets add, as in `walk`: such a row has no
+                // XOR left, and its runs may be cut anywhere.
+                let (tiled, xor) = if xor & columns == 0 {
+                    (base + row + u64::from(xor), 0)
+                } else {
+                    (base + row, xor)
+                };
+                rows.push(CopyRow {
+                    tiled,
+                    xor,
+                    linear: linear_row(z, y),
+                });
+            }
+        }
+        Ok(CopyTable {
+            runs,
+            rows,
+            tiled_bytes: self.bytes_from(mip),
+            linear_bytes: need as u64,
+        })
+    }
+}
+
+/// One contiguous run of a [`CopyTable`], the same on every row of the
+/// subresource: `tiled` is relative to the row's [`CopyRow::tiled`] (before
+/// the row's XOR), `linear` to its [`CopyRow::linear`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyRun {
+    pub tiled: u64,
+    pub linear: u32,
+    pub len: u32,
+}
+
+/// One row (of one depth slice) of a [`CopyTable`]: run `r` copies
+/// `tiled + (r.tiled ^ xor)` to `linear + r.linear`, `r.len` bytes. `xor`
+/// is 0 but in the XOR modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyRow {
+    pub tiled: u64,
+    pub xor: u32,
+    pub linear: u64,
+}
+
+/// [`Layout::detile`] of one subresource as data: the runs it copies, once,
+/// and the rows they repeat on, once (`runs + rows` entries, not their
+/// product; a 4096x4096 BC7 mip 0 is 1,024 rows and as many runs at most).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyTable {
+    pub runs: Vec<CopyRun>,
+    pub rows: Vec<CopyRow>,
+    /// Bytes of tiled memory the detile requires ([`Layout::bytes_from`]
+    /// of the mip).
+    pub tiled_bytes: u64,
+    /// Bytes of linear memory the rows reach.
+    pub linear_bytes: u64,
+}
+
+impl CopyTable {
+    /// Bytes the table copies.
+    pub fn copied_bytes(&self) -> u64 {
+        let row: u64 = self.runs.iter().map(|r| u64::from(r.len)).sum();
+        row * self.rows.len() as u64
+    }
+
+    /// Whether every source offset, destination offset and length the table
+    /// makes is a multiple of `to` (a power of two): checked on the parts,
+    /// so it holds for every row and run combined.
+    pub fn aligned(&self, to: u64) -> bool {
+        debug_assert!(to.is_power_of_two());
+        let mask = to - 1;
+        self.runs
+            .iter()
+            .all(|r| (r.tiled | u64::from(r.linear) | u64::from(r.len)) & mask == 0)
+            && self
+                .rows
+                .iter()
+                .all(|r| (r.tiled | u64::from(r.xor) | r.linear) & mask == 0)
+    }
+
+    /// The copy the table describes, on the CPU, every run checked against
+    /// both buffers: what a copier given the table must do.
+    pub fn apply(&self, tiled: &[u8], linear: &mut [u8]) -> Result<(), Error> {
+        if (tiled.len() as u64) < self.tiled_bytes || (linear.len() as u64) < self.linear_bytes {
+            return Err(Error::TooSmall);
+        }
+        for row in &self.rows {
+            for run in &self.runs {
+                let from = row
+                    .tiled
+                    .checked_add(run.tiled ^ u64::from(row.xor))
+                    .and_then(|at| usize::try_from(at).ok())
+                    .ok_or(Error::TooSmall)?;
+                let to = row
+                    .linear
+                    .checked_add(u64::from(run.linear))
+                    .and_then(|at| usize::try_from(at).ok())
+                    .ok_or(Error::TooSmall)?;
+                let n = run.len as usize;
+                let src = tiled
+                    .get(from..from.checked_add(n).ok_or(Error::TooSmall)?)
+                    .ok_or(Error::TooSmall)?;
+                let dst = linear
+                    .get_mut(to..to.checked_add(n).ok_or(Error::TooSmall)?)
+                    .ok_or(Error::TooSmall)?;
+                dst.copy_from_slice(src);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn copy_run<const DETILE: bool>(
@@ -2133,6 +2339,214 @@ mod tests {
                     "{swizzle:?} {bytes} B: {:.0} MB/s",
                     linear.len() as f64 / secs / 1e6
                 );
+            }
+        }
+    }
+
+    /// The layouts copy tables are checked over: linear and the plain tiled
+    /// modes with RGBA8, BC1 and BC3/BC7-sized elements, odd and
+    /// power-of-two sizes with mip tails, arrays, thick 3D, and the XOR
+    /// modes on both pipe configurations.
+    fn copy_table_cases() -> Vec<Layout> {
+        let mut out = Vec::new();
+        for swizzle in [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_D,
+        ] {
+            for n in [1, 2, 4, 8, 16] {
+                out.push(
+                    Layout::new(&Desc {
+                        depth: 3,
+                        ..desc(73, 39, 7, n, swizzle)
+                    })
+                    .unwrap(),
+                );
+                out.push(Layout::new(&desc(256, 128, 9, n, swizzle)).unwrap());
+            }
+            // BC7 (and BC3): 16-byte blocks of 4x4 texels; BC1: 8 bytes.
+            out.push(
+                Layout::new(&Desc {
+                    block: 4,
+                    ..desc(1000, 700, 10, 16, swizzle)
+                })
+                .unwrap(),
+            );
+            out.push(
+                Layout::new(&Desc {
+                    block: 4,
+                    depth: 2,
+                    ..desc(109, 71, 7, 8, swizzle)
+                })
+                .unwrap(),
+            );
+            out.push(
+                Layout::new(&Desc {
+                    block: 4,
+                    ..desc(512, 512, 10, 8, swizzle)
+                })
+                .unwrap(),
+            );
+        }
+        out.push(
+            Layout::new(&Desc {
+                dimension: Dimension::Tex3d,
+                depth: 16,
+                ..desc(64, 32, 7, 4, Swizzle::SW_4KB_S)
+            })
+            .unwrap(),
+        );
+        out.push(
+            Layout::new(&Desc {
+                dimension: Dimension::Tex3d,
+                depth: 9,
+                ..desc(40, 24, 5, 8, Swizzle::SW_64KB_S)
+            })
+            .unwrap(),
+        );
+        for swizzle in [
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
+        ] {
+            for (pipes, base) in [(Pipes::SERIES_X, 0), (Pipes::SERIES_S, 0x2d)] {
+                for (w, h, bpe, mips, depth) in [
+                    (256, 256, 4, 1, 1),
+                    (100, 60, 4, 7, 3),
+                    (300, 200, 16, 9, 2),
+                ] {
+                    out.push(
+                        Layout::for_gpu(
+                            &Desc {
+                                depth,
+                                ..desc(w, h, mips, bpe, swizzle)
+                            },
+                            pipes,
+                            base,
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// A table, applied, writes what the detile writes, byte for byte and
+    /// padding untouched, at odd and at 256-byte pitches.
+    #[test]
+    fn copy_tables_detile_as_the_walk_does() {
+        let mut checked = 0;
+        for l in copy_table_cases() {
+            let tiled: Vec<u8> = (0..l.size)
+                .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8)
+                .collect();
+            let n = l.desc.element_bytes as usize;
+            let slices = if l.desc.dimension == Dimension::Tex3d {
+                1
+            } else {
+                l.slices
+            };
+            for slice in 0..slices {
+                for mip in 0..l.desc.mips {
+                    let m = l.mips[mip as usize];
+                    let bytes = m.width as usize * n;
+                    for pitch in [bytes + 3, bytes.next_multiple_of(256)] {
+                        let plane = pitch * m.height as usize + 5;
+                        let len = (m.depth as usize - 1) * plane
+                            + (m.height as usize - 1) * pitch
+                            + bytes;
+                        let mut walked = vec![0xcc; len];
+                        let mut tabled = walked.clone();
+                        l.detile(&tiled, mip, slice, &mut walked, pitch, plane)
+                            .unwrap();
+                        let table = l.copy_table(mip, slice, pitch, plane).unwrap();
+                        assert_eq!(table.linear_bytes as usize, len);
+                        assert_eq!(
+                            table.copied_bytes(),
+                            (bytes * m.height as usize * m.depth as usize) as u64
+                        );
+                        table.apply(&tiled, &mut tabled).unwrap();
+                        assert!(
+                            walked == tabled,
+                            "{:?} mip {mip} slice {slice} pitch {pitch}",
+                            l.desc
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "{checked}");
+    }
+
+    /// The table refuses what the detile refuses, and a buffer too small for
+    /// it is refused, not overrun.
+    #[test]
+    fn copy_tables_refuse_as_the_walk_does() {
+        let l = Layout::new(&Desc {
+            block: 4,
+            ..desc(256, 256, 7, 16, Swizzle::SW_64KB_S)
+        })
+        .unwrap();
+        assert_eq!(l.copy_table(7, 0, 4096, 0), Err(Error::Invalid));
+        assert_eq!(l.copy_table(0, 1, 4096, 0), Err(Error::Invalid));
+        assert_eq!(l.copy_table(0, 0, 64 * 16 - 1, 0), Err(Error::TooSmall));
+        let table = l.copy_table(0, 0, 1024, 0).unwrap();
+        let tiled = vec![0u8; table.tiled_bytes as usize];
+        let mut linear = vec![0u8; table.linear_bytes as usize];
+        assert_eq!(
+            table.apply(&tiled[..tiled.len() - 1], &mut linear),
+            Err(Error::TooSmall)
+        );
+        let short = linear.len() - 1;
+        assert_eq!(
+            table.apply(&tiled, &mut linear[..short]),
+            Err(Error::TooSmall)
+        );
+        assert_eq!(table.apply(&tiled, &mut linear), Ok(()));
+        let r =
+            Layout::for_gpu(&desc(64, 64, 1, 4, Swizzle::SW_4KB_R_X), Pipes::SERIES_X, 0).unwrap();
+        assert_eq!(r.copy_table(0, 0, 256, 0), Err(Error::Unsupported));
+        let deep = Layout::new(&Desc {
+            dimension: Dimension::Tex3d,
+            depth: 4,
+            ..desc(16, 16, 1, 4, Swizzle::SW_4KB_S)
+        })
+        .unwrap();
+        assert_eq!(deep.copy_table(0, 1, 64, 1024), Err(Error::Invalid));
+        assert_eq!(deep.copy_table(0, 0, 64, usize::MAX), Err(Error::TooSmall));
+    }
+
+    /// Elements of 4 bytes or more, block compression among them, make
+    /// tables of whole 32-bit words at 256-byte pitches; the plain modes'
+    /// rows carry no XOR.
+    #[test]
+    fn copy_tables_of_wide_elements_are_in_words() {
+        for l in copy_table_cases() {
+            let n = l.desc.element_bytes as usize;
+            for mip in 0..l.desc.mips {
+                let m = l.mips[mip as usize];
+                let pitch = (m.width as usize * n).next_multiple_of(256);
+                let table = l
+                    .copy_table(mip, 0, pitch, pitch * m.height as usize)
+                    .unwrap();
+                if n >= 4 {
+                    assert!(table.aligned(4), "{:?} mip {mip}", l.desc);
+                }
+                if !l.desc.swizzle.xor() {
+                    assert!(
+                        table.rows.iter().all(|r| r.xor == 0),
+                        "{:?} mip {mip}",
+                        l.desc
+                    );
+                }
             }
         }
     }

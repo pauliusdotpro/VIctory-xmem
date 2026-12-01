@@ -278,6 +278,15 @@ pub(crate) fn levels_changed_after(start: u64) {
 
 static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// Starts of placed textures whose host copy was let go to move it out of a
+/// texture block being emptied (`crate::resource` `move_out`): their slots are
+/// made due at the next texture pass ([`HostHeap::texture_slots_remapped`]).
+static MOVED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+pub(crate) fn moved(starts: Vec<u64>) {
+    MOVED.lock().unwrap_or_else(|e| e.into_inner()).extend(starts);
+}
+
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
 /// has run ([`HostHeap::texture_slot_flip`]).
@@ -2234,11 +2243,27 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let written = std::mem::take(&mut *self.content.lock().unwrap_or_else(|e| e.into_inner()));
-        let ready = if written.is_empty() {
+        let mut ready = if written.is_empty() {
             0
         } else {
             self.written_slots(written.into_iter(), frame)
         };
+        // Slots of textures moved out of a block being emptied ([`moved`]).
+        let moved = std::mem::take(&mut *MOVED.lock().unwrap_or_else(|e| e.into_inner()));
+        if !moved.is_empty() {
+            let mut slots: Vec<u32> = {
+                let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                moved.iter().flat_map(|&start| placed.slots_at(start)).collect()
+            };
+            slots.sort_unstable();
+            slots.dedup();
+            slots.retain(|&slot| !self.tabled_lately(slot, frame));
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &slots {
+                textures.changed(slot, frame, frame + 1);
+            }
+            ready += slots.len();
+        }
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return ready;

@@ -437,6 +437,11 @@ trait Source: Send {
     fn mouse_pad(&mut self, _active: bool) -> PadState {
         PadState::default()
     }
+    /// Scripted pad input (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`), merged into
+    /// the pad the title reads whatever else is connected or focused.
+    fn scripted_pad(&mut self) -> Option<PadState> {
+        None
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -485,6 +490,75 @@ fn merged(a: PadState, b: PadState) -> PadState {
     }
 }
 
+/// Keys the scripted input (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`) gives the
+/// pad only, not the keyboard device: the stand-in's sticks and triggers.
+/// On the keyboard the title's native keys (`keyboard_events.rs`) made them
+/// actions of their own: L the phone camera (D-pad up), C look behind, J/K
+/// boat strafe, so a scripted L held the phone instead of turning the camera.
+const SCRIPT_PAD_ONLY: [u8; 10] = *b"WASDIJKLZC";
+
+/// A bench script read from `VICTORY_KEYS_FILE`: keys held, and axes set
+/// directly (`lx ly rx ry lt rt`, in that order).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Script {
+    keys: Vec<u8>,
+    axes: [Option<f32>; 6],
+}
+
+/// `<milliseconds> <virtual key codes...> [lx=.. ly=.. rx=.. ry=.. lt=.. rt=..]`:
+/// sticks clamped to -1..1 (right and up positive), triggers to 0..1.
+fn parse_script(message: &str) -> (u64, Script) {
+    let mut fields = message.split_whitespace();
+    let ms = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut script = Script::default();
+    for field in fields {
+        if let Some((name, value)) = field.split_once('=') {
+            let names = ["lx", "ly", "rx", "ry", "lt", "rt"];
+            let Some(i) = names.iter().position(|n| name.eq_ignore_ascii_case(n)) else {
+                continue;
+            };
+            let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite()) else {
+                continue;
+            };
+            let (low, high) = if i >= 4 { (0.0, 1.0) } else { (-1.0, 1.0) };
+            script.axes[i] = Some(v.clamp(low, high));
+        } else if let Ok(vk) = field.parse::<u8>() {
+            script.keys.push(vk);
+        }
+    }
+    (ms, script)
+}
+
+/// The scripted keys as the stand-in pad presses them (default table), with
+/// the script's axes in place of the keys'; `None` with nothing scripted.
+fn script_pad(keys: &[u8], axes: &[Option<f32>; 6]) -> Option<PadState> {
+    if keys.is_empty() && axes.iter().all(Option::is_none) {
+        return None;
+    }
+    let keys: Vec<KeyState> = keys
+        .iter()
+        .map(|&vk| KeyState {
+            virtual_key: vk,
+            ..Default::default()
+        })
+        .collect();
+    let mut pad = fallback_for(&keys, false);
+    let [lx, ly, rx, ry, lt, rt] = *axes;
+    let set = |to: &mut f32, v: Option<f32>| *to = v.unwrap_or(*to);
+    set(&mut pad.left_x, lx);
+    set(&mut pad.left_y, ly);
+    set(&mut pad.right_x, rx);
+    set(&mut pad.right_y, ry);
+    set(&mut pad.left_trigger, lt);
+    set(&mut pad.right_trigger, rt);
+    Some(pad)
+}
+
+/// Polls in which scripted input was merged into the pad the title reads,
+/// and new readings among them (logged at debug, at powers of two).
+static SCRIPTED_POLLS: AtomicU64 = AtomicU64::new(0);
+static SCRIPTED_READINGS: AtomicU64 = AtomicU64::new(0);
+
 /// Whether the title sees one pad that is always there, fed by the keyboard
 /// and by every host pad (on by default; `VICTORY_ONE_PAD=0` shows each host
 /// pad as a device of its own, and the stand-in only while there is none).
@@ -492,8 +566,14 @@ fn merged(a: PadState, b: PadState) -> PadState {
 /// when a pad was switched on, it showed its controller-disconnected screen
 /// until the pad was off again. It also keeps a pad the host lists twice (its
 /// own slot and a remapper's) from being two players.
+///
+/// On by default again, as in the forks this came from (2773fdf had it only
+/// with `VICTORY_ONE_PAD=1`, and left the lines above as they were). A
+/// wireless pad switches itself off when left alone and comes back as a pad
+/// newly connected: with a pad of its own in the title's list, that is the
+/// case described above.
 fn one_pad() -> bool {
-    std::env::var_os("VICTORY_ONE_PAD").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
 }
 
 #[repr(C)]
@@ -835,17 +915,17 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, scripted) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
             let mouse = source.mouse_pad(stand_in_active);
-            (pads, keys, mouse)
+            (pads, keys, mouse, source.scripted_pad())
         };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+            .poll(&self.devices, self.one_pad, pads, keys, mouse, scripted);
         self.deliver(events);
     }
 
@@ -892,9 +972,10 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: PadState,
+        scripted: Option<PadState>,
     ) -> Vec<Event> {
         let now = now();
-        let mut events = std::mem::take(&mut self.pending);
+        let events = std::mem::take(&mut self.pending);
         #[allow(unused_mut)]
         let mut keys = keys;
         #[cfg(windows)]
@@ -1002,6 +1083,43 @@ impl State {
         let stand_in = self
             .steer
             .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
+        // Scripted input goes into the pad the title reads: the one pad, else
+        // the first host pad, else the stand-in. Not into the stand-in's key
+        // mapping, which native input (on by default) leaves to the mouse.
+        let (mut pads, mut stand_in) = (pads, stand_in);
+        let target = scripted.map(|s| {
+            let first = pads.iter().position(Option::is_some).filter(|_| !one_pad);
+            match first {
+                Some(i) => pads[i] = pads[i].map(|p| merged(p, s)),
+                None => stand_in = merged(stand_in, s),
+            }
+            let index = first.unwrap_or(FALLBACK);
+            (index, self.slots[index].sequence)
+        });
+        let events = self.publish(devices, one_pad, pads, keys, stand_in, now, events);
+        if let Some((index, before)) = target {
+            let polls = SCRIPTED_POLLS.fetch_add(1, Ordering::Relaxed) + 1;
+            let new = u64::from(self.slots[index].sequence != before);
+            let readings = SCRIPTED_READINGS.fetch_add(new, Ordering::Relaxed) + new;
+            if polls.is_power_of_two() {
+                tracing::debug!(polls, readings, device = index, "scripted input applied");
+            }
+        }
+        events
+    }
+
+    /// Records the polled pads and keys as the devices the title sees.
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &mut self,
+        devices: &[Device; DEVICES],
+        one_pad: bool,
+        pads: [Option<PadState>; PADS],
+        keys: Vec<KeyState>,
+        stand_in: PadState,
+        now: u64,
+        mut events: Vec<Event>,
+    ) -> Vec<Event> {
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1792,34 +1910,33 @@ mod host {
             self.empty_until[slot] = None;
             // Without focus a pad reads as connected and untouched
             // (`VICTORY_PAD_FOCUS=1`): avoids ghost inputs when unfocused
-            // without triggering the title's controller-lost screen.
+            // without triggering the title's controller-lost screen. The
+            // scripted keys are merged later ([`Source::scripted_pad`]).
             if pad_needs_focus() && !focused() {
                 return Some(PadState::default());
             }
-            #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
-            // The scripted keys (`VICTORY_KEYS`) also press the first
-            // pad's buttons, by the stand-in pad's table: with a real pad
-            // connected the stand-in is not there, and a title that listens
-            // to the pad (the title's start screen) saw nothing.
+            Some(convert(&state.Gamepad))
+        }
+
+        /// The scripted keys (`VICTORY_KEYS`, `VICTORY_KEYS_FILE`) press the
+        /// pad the title reads, as the stand-in pad would (buttons, sticks,
+        /// triggers), with or without focus or a real pad. (Claude Opus 5.5,
+        /// CGBJ-063: a bench harness for comparing builds; nothing without
+        /// those settings.)
+        fn scripted_pad(&mut self) -> Option<PadState> {
             #[cfg(feature = "diagnostics")]
-            if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) =
-                        super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
-                    {
-                        pad.buttons |= button;
-                    }
-                }
-            }
-            Some(pad)
+            let mut keys = scripted();
+            #[cfg(not(feature = "diagnostics"))]
+            let mut keys = Vec::new();
+            let script = live_test();
+            keys.extend(script.keys);
+            super::script_pad(&keys, &script.axes)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
-            let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
+            // Scripted stick and trigger keys press the pad only.
+            let mut down = scripted_keys();
+            down.retain(|vk| !SCRIPT_PAD_ONLY.contains(vk));
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -2033,6 +2150,66 @@ mod host {
             .collect()
     }
 
+    /// The scripted keys held now: `VICTORY_KEYS` (diagnostics builds) and
+    /// the keys file (`VICTORY_KEYS_FILE`, every build).
+    fn scripted_keys() -> Vec<u8> {
+        #[cfg(feature = "diagnostics")]
+        let mut down = scripted();
+        #[cfg(not(feature = "diagnostics"))]
+        let mut down = Vec::new();
+        down.extend(live_test().keys);
+        down
+    }
+
+    /// Bench input from a file (adapted from edsuuu/VI-BR-PORT cf3394b6 via
+    /// chapter-xen): the file holds a duration in milliseconds, virtual key
+    /// codes and optionally axes ([`super::parse_script`]); they are held
+    /// that long (at most 10 minutes), and the file is removed once read.
+    fn live_test() -> super::Script {
+        static PATH: LazyLock<Option<std::path::PathBuf>> =
+            LazyLock::new(|| std::env::var_os("VICTORY_KEYS_FILE").map(Into::into));
+        let Some(path) = PATH.as_ref() else {
+            return super::Script::default();
+        };
+        struct State {
+            poll: Instant,
+            release: Instant,
+            script: super::Script,
+        }
+        static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
+            let now = Instant::now();
+            Mutex::new(State {
+                poll: now,
+                release: now,
+                script: super::Script::default(),
+            })
+        });
+        let now = Instant::now();
+        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if now >= state.poll {
+            state.poll = now + Duration::from_millis(50);
+            if let Ok(message) = std::fs::read_to_string(path) {
+                let _ = std::fs::remove_file(path);
+                let (ms, script) = super::parse_script(&message);
+                let ms = ms.min(600_000);
+                let [lx, ly, rx, ry, lt, rt] = script.axes;
+                tracing::info!(
+                    ms,
+                    keys = ?script.keys,
+                    lx, ly, rx, ry, lt, rt,
+                    "bench script read (VICTORY_KEYS_FILE)"
+                );
+                state.script = script;
+                state.release = now + Duration::from_millis(ms);
+            }
+        }
+        if now < state.release {
+            state.script.clone()
+        } else {
+            super::Script::default()
+        }
+    }
+
     /// Whether pads are read only while our window has focus
     /// (`VICTORY_PAD_FOCUS=1`; off by default, as the console reads pads).
     fn pad_needs_focus() -> bool {
@@ -2132,6 +2309,7 @@ mod tests {
         mouse: PadState,
         mouse_active_log: Vec<bool>,
         rumble: Vec<(usize, u16, u16)>,
+        scripted: Option<PadState>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -2154,6 +2332,9 @@ mod tests {
             } else {
                 PadState::default()
             }
+        }
+        fn scripted_pad(&mut self) -> Option<PadState> {
+            self.0.lock().unwrap().scripted
         }
     }
 
@@ -2416,6 +2597,99 @@ mod tests {
         assert_eq!(pad(hub), PadState::default());
         assert_eq!(log.lock().unwrap().len(), 1);
         assert!(!hub.state().slots[2].connected);
+    }
+
+    #[test]
+    fn a_scripted_l_turns_the_right_stick_of_the_pad_the_title_reads() {
+        // A real pad in slot 0, one-pad mode: the title reads the one pad.
+        let (hub, host) = fake_with(true);
+        let real = PadState {
+            buttons: A,
+            right_x: -0.02,
+            left_y: 0.01,
+            ..Default::default()
+        };
+        host.lock().unwrap().pads[0] = Some(real);
+        host.lock().unwrap().scripted = script_pad(&[b'L'], &[None; 6]);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let p = pad(r);
+        release(r);
+        assert_eq!(
+            (p.buttons, p.right_x, p.right_y, p.left_y),
+            (A, 1.0, 0.0, 0.01)
+        );
+        assert!(!hub.state().slots[0].connected);
+        // Axes set directly, beside the keys.
+        let axes = [Some(-0.5), None, None, Some(0.25), None, Some(1.0)];
+        host.lock().unwrap().scripted = script_pad(&[b'W'], &axes);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let p = pad(r);
+        release(r);
+        assert_eq!(
+            (p.left_x, p.left_y, p.right_x, p.right_y, p.right_trigger),
+            (-0.5, 1.0, -0.02, 0.25, 1.0)
+        );
+        // Over when the script is.
+        host.lock().unwrap().scripted = None;
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), real);
+        release(r);
+
+        // Each host pad its own device: the first host pad gets it.
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[1] = Some(real);
+        host.lock().unwrap().scripted = script_pad(&[b'L'], &[None; 6]);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, 1).unwrap();
+        assert_eq!(pad(r).right_x, 1.0);
+        release(r);
+        assert!(!hub.state().slots[FALLBACK].connected);
+    }
+
+    #[test]
+    fn scripts_parse_keys_and_clamped_axes() {
+        let (ms, script) = parse_script("29000 76 300 x rx=2 ry=-0.5 lt=-1 RT=0.25 lx=nan q=1\n");
+        assert_eq!(ms, 29000);
+        assert_eq!(script.keys, [76]);
+        assert_eq!(
+            script.axes,
+            [None, None, Some(1.0), Some(-0.5), Some(0.0), Some(0.25)]
+        );
+        let (ms, script) = parse_script("500 74 75");
+        assert_eq!(
+            (ms, script.keys, script.axes),
+            (500, vec![74, 75], [None; 6])
+        );
+        let p = script_pad(&[b'J', b'K', b'Z'], &[None; 6]).unwrap();
+        assert_eq!((p.right_x, p.right_y, p.left_trigger), (-1.0, -1.0, 1.0));
+        // Nothing scripted, nothing pressed.
+        assert_eq!(script_pad(&[], &[None; 6]), None);
+        assert_eq!(parse_script(""), (0, Script::default()));
+    }
+
+    #[test]
+    fn without_a_script_the_pads_are_as_before() {
+        let (hub, host) = fake_with(true);
+        let real = PadState {
+            buttons: B,
+            right_x: 0.5,
+            ..Default::default()
+        };
+        host.lock().unwrap().pads[0] = Some(real);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), real);
+        release(r);
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[0] = Some(real);
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, 0).unwrap();
+        assert_eq!(pad(r), real);
+        release(r);
+        assert!(!hub.state().slots[FALLBACK].connected);
     }
 
     #[test]

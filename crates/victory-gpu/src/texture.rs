@@ -41,13 +41,13 @@ macro_rules! once {
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
-    /// A buffer of its own, or the block [`Staging::piece`] is part of.
-    buffer: ID3D12Resource,
-    /// Where in `buffer` it begins (the footprints count from there).
-    base: u64,
-    /// Back in the pool with the last list that names it.
-    _piece: Option<crate::pool::StagingPiece>,
-    data: *mut u8,
+    /// The staging buffer: made with the staging state, or (with
+    /// `VICTORY_GPU_DETILE=1`) when the CPU first detiles into it or a copy
+    /// first reads it, which a texture the card fills never does.
+    buffer: std::sync::OnceLock<Buffer>,
+    /// The host texture's resource and description, to name a buffer made
+    /// late: resource, width, height, depth or layers, DXGI format.
+    named: (usize, u64, u32, u16, i32),
     from_recheck: std::sync::atomic::AtomicBool,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
@@ -83,6 +83,79 @@ pub(crate) struct Staging {
     /// How many bytes of the texture's memory were mapped when a list last
     /// recorded an upload of it (0: not asked).
     expected: std::sync::atomic::AtomicU64,
+    /// Its first fill is to be detiled on the card (`crate::detile`) by the
+    /// prelude that uploads it, not into the staging buffer.
+    card: std::sync::atomic::AtomicBool,
+    /// The asking that fill went by (bit 63: the guards' asking), for
+    /// `VICTORY_GPU_DETILE_VERIFY`.
+    card_asked: std::sync::atomic::AtomicU64,
+    /// That fill is a refill (1), one an audit's probe asked for (2), or a
+    /// first fill (0): its way, for the verify.
+    card_refill: std::sync::atomic::AtomicU8,
+}
+
+/// What a fill by the card (`crate::detile`) went by: the write watch's
+/// asking, the guards', or nothing (a texture picked by index).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Track {
+    Watched = 0,
+    Guarded = 1,
+    Picked = 2,
+}
+
+thread_local! {
+    /// The thread fills textures ahead of the lists (`ahead`): a fill the
+    /// card does not take there is the CPU's, into the staging buffer.
+    pub(crate) static AHEAD_FILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The thread fills on the CPU what the card was to fill
+    /// (`Staging::fill_on_cpu`): what it reads and detiles is counted so.
+    static FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A staging buffer.
+struct Buffer {
+    /// A buffer of its own, or the block `_piece` is part of.
+    buffer: ID3D12Resource,
+    /// Where in `buffer` it begins (the footprints count from there).
+    base: u64,
+    /// Back in the pool with the last list that names it.
+    _piece: Option<crate::pool::StagingPiece>,
+    data: *mut u8,
+}
+
+/// A staging buffer of `total` bytes: a piece of the pool's blocks, or a
+/// buffer of its own named by `named` (`Staging::named`); `None` while the
+/// residency turns uploads down, or without memory.
+fn stage(total: u64, named: (usize, u64, u32, u16, i32)) -> Option<Buffer> {
+    let host = host()?;
+    match crate::pool::staging(host, total) {
+        Some((piece, buffer, base, data)) => Some(Buffer {
+            buffer,
+            base,
+            _piece: Some(piece),
+            data,
+        }),
+        None => {
+            if crate::residency::upload_refused() {
+                crate::residency::note_staging_deferred();
+                return None;
+            }
+            let (buffer, data) = host.texture_staging(total)?;
+            let (resource, width, height, depth, format) = named;
+            crate::host::name(&buffer, || {
+                format!(
+                    "staging of {:?} {width}x{height}x{depth} f{format}",
+                    resource as This
+                )
+            });
+            Some(Buffer {
+                buffer,
+                base: 0,
+                _piece: None,
+                data,
+            })
+        }
+    }
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -96,6 +169,82 @@ struct Last {
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
     levels: Vec<Level>,
+    /// The host copy was filled by the card at asking `asked`
+    /// (`crate::detile`) and no hash of those bytes was taken: the first
+    /// hash taken while no write was seen since is what it holds.
+    unhashed: bool,
+    /// Filled by the card in guarded memory and audited by its probes.
+    audit: Option<Audit>,
+}
+
+/// The card's audit of a guarded host copy it filled
+/// (`crate::detile::probe`), in place of the CPU's hash: the probe words of
+/// what the host copy holds (`None` while the probe taken ahead of its fill
+/// is on its way), a probe on its way, the frame the next probe is due and
+/// the frames between two, and the stamp version of its memory at the fill.
+///
+/// Sound as the CPU's audit is: the guards (and versions) tell every write
+/// they see at once, as before; the probe that goes ahead of a fill reads
+/// the memory before the fill does, so a write between them shows in the
+/// next probe as a change (and is refilled), never the other way round; a
+/// probe that differs from the words the host copy holds is a change the
+/// guards did not see, refilled. One probe every `AUDIT_FRAMES` frames, as
+/// the CPU's hash; every frame where some view of the memory is not guarded
+/// (where the CPU hashed at every check). Its answer comes a submission or
+/// more later than the CPU's did.
+struct Audit {
+    held: Option<Vec<u64>>,
+    probe: Option<Arc<crate::detile::Probe>>,
+    due: u64,
+    every: u64,
+    version: Option<u64>,
+}
+
+impl Audit {
+    /// The audit of a fill by the guards' asking `asked` of the `len` bytes
+    /// at `start`, whose stamp was `stamp`: its probe asked for now, to go
+    /// ahead of the fill.
+    fn new(start: usize, len: usize, asked: u64, stamp: Option<(u64, bool)>) -> Audit {
+        let every = if stamp.is_some_and(|s| s.1) {
+            AUDIT_FRAMES
+        } else {
+            1
+        };
+        Audit {
+            held: None,
+            probe: Some(crate::detile::probe(start, len, asked)),
+            due: crate::frame::current() + every,
+            every,
+            version: stamp.map(|s| s.0),
+        }
+    }
+}
+
+impl Last {
+    /// Nothing asked, hashed or filled yet.
+    fn untouched(&self) -> bool {
+        self.asked == 0
+            && self.hash.is_none()
+            && self.levels.is_empty()
+            && self.partial.is_none()
+            && !self.unhashed
+            && self.audit.is_none()
+    }
+}
+
+/// `Staging::card_asked` of a fill by asking `asked` of what `track` says.
+fn card_asked(asked: u64, track: Track) -> u64 {
+    asked & !(3 << 62) | (track as u64) << 62
+}
+
+/// The asking and the track of `Staging::card_asked`'s word.
+fn card_asked_of(word: u64) -> (u64, Track) {
+    let track = match word >> 62 {
+        0 => Track::Watched,
+        1 => Track::Guarded,
+        _ => Track::Picked,
+    };
+    (word & !(3 << 62), track)
 }
 
 enum Levels {
@@ -109,6 +258,8 @@ struct Level {
     hash: Option<Digest>,
     checked: u64,
     blind: bool,
+    /// Filled by the card, no hash taken (as [`Last::unhashed`]).
+    card: bool,
 }
 
 pub(crate) fn version_counts() -> [u64; 4] {
@@ -518,8 +669,11 @@ pub(crate) fn live_staging_bytes() -> u64 {
 impl Drop for Staging {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
-        STAGED[0].fetch_sub(1, Relaxed);
-        STAGED[1].fetch_sub(self.bytes, Relaxed);
+        // (A texture the card filled may never have had one.)
+        if self.buffer.get().is_some() {
+            STAGED[0].fetch_sub(1, Relaxed);
+            STAGED[1].fetch_sub(self.bytes, Relaxed);
+        }
     }
 }
 
@@ -596,6 +750,15 @@ static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::ne
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
+    // A fill of it ahead of the lists on our threads' queue
+    // (`ahead`, `crate::detile`) runs to its end before the list that writes
+    // it records that write (no fill lands over it after), and none is
+    // taken from now on.
+    if crate::detile::ahead_queue()
+        && let Some(copy) = crate::resource::host_copy(resource)
+    {
+        ahead::listed(&copy);
+    }
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default)
@@ -904,10 +1067,56 @@ impl PreludeUpload {
         ))
     }
 
+    /// At the prelude that uploads it: a first fill to be detiled on the
+    /// card (`crate::detile`) is added to `work`, and its slice of the ring
+    /// is where the copies read from. What the card cannot take now is
+    /// detiled on the CPU here, into the staging buffer (`None`).
+    pub(crate) fn card_source(&self, work: &mut crate::detile::Work) -> Option<u64> {
+        use std::sync::atomic::Ordering::AcqRel;
+        let s = &self.staging;
+        if !s.card.swap(false, AcqRel) {
+            return None;
+        }
+        let asked = s.card_asked.load(std::sync::atomic::Ordering::Acquire);
+        let verify = s.verify(&self.copy.texture, asked);
+        let path = match s.card_refill.load(std::sync::atomic::Ordering::Acquire) {
+            0 => crate::detile::Path::List,
+            1 => crate::detile::Path::Refill,
+            _ => crate::detile::Path::ProbeRefill,
+        };
+        // A fill picked by index is never checked again: confirmed instead.
+        let picked = card_asked_of(asked).1 == Track::Picked;
+        match crate::detile::reserve(
+            work,
+            &s.layout,
+            &s.subs(),
+            s.memory as usize,
+            s.read,
+            s.bytes,
+            path,
+            verify,
+            picked,
+        ) {
+            Ok(at) => Some(at),
+            Err(why) => {
+                crate::detile::refused(why, s.read);
+                s.fill_on_cpu();
+                None
+            }
+        }
+    }
+
     /// Records `CopyTextureRegion` onto `cmd_list`
     /// (the prelude command list). `self.copy.texture` must already be in
-    /// `D3D12_RESOURCE_STATE_COPY_DEST`.
-    pub(crate) fn record(&self, cmd_list: &ID3D12GraphicsCommandList, levels: u32) {
+    /// `D3D12_RESOURCE_STATE_COPY_DEST`. The copies read the staging
+    /// buffer, or `from` (the detile ring and the fill's place in it,
+    /// `crate::detile`), laid out the same.
+    pub(crate) fn record(
+        &self,
+        cmd_list: &ID3D12GraphicsCommandList,
+        levels: u32,
+        from: Option<(&ID3D12Resource, u64)>,
+    ) {
         let texture = &self.copy.texture;
         if self
             .staging
@@ -933,7 +1142,20 @@ impl PreludeUpload {
                 .sum();
             ledger::recorded(ledger::STAGED, bytes, copies);
         }
-        let (buffer, base) = (&self.staging.buffer, self.staging.base);
+        let (buffer, base) = match from {
+            Some(from) => from,
+            None => match self.staging.staging_buffer() {
+                Some(b) => (&b.buffer, b.base),
+                None => {
+                    // No memory for a staging buffer now: uploaded later.
+                    use std::sync::atomic::Ordering::Release;
+                    self.staging.uploaded.store(false, Release);
+                    self.staging.dirty.store(true, Release);
+                    self.staging.dirty_levels.store(u32::MAX, Release);
+                    return;
+                }
+            },
+        };
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
             if i < 32 && levels & (1 << i) == 0 {
                 continue;
@@ -1020,18 +1242,19 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 }
 
 impl Staging {
-    fn refresh_levels(&self, last: &mut Last, written: &[(usize, u64)], previous: u64) -> Levels {
-        use std::sync::atomic::Ordering::Relaxed;
+    /// The levels [`Staging::refresh_levels`] checks one by one: each one's
+    /// bytes in the texture's memory and its stamp (version, sealed); `None`
+    /// where the texture is checked whole.
+    fn level_parts(&self) -> Option<[(usize, usize, u64, bool); 32]> {
         if self.layout.slices != 1
             || self.layout.desc.dimension != victory_formats::texture::Dimension::Tex2d
             || self.layout.desc.samples != 1
             || self.footprints.len() > 32
             || self.read < 4096
         {
-            return Levels::Whole;
+            return None;
         }
         let start = self.memory as usize;
-        let frame = crate::frame::current();
         let mut parts = [(0, 0, 0, false); 32];
         for (i, dst) in parts.iter_mut().enumerate().take(self.footprints.len()) {
             let mip = &self.layout.mips[self.first as usize + i];
@@ -1043,19 +1266,23 @@ impl Staging {
                     * u64::from(mip.rows)
                     * u64::from(self.layout.desc.element_bytes)
             } as usize;
-            let Some(hi) = lo
+            let hi = lo
                 .checked_add(bytes)
                 .map(|hi| hi.min(self.read))
-                .filter(|&hi| hi > lo)
-            else {
-                return Levels::Whole;
-            };
-            let Some((version, sealed)) = crate::inplace::texture_stamp(start + lo, start + hi)
-            else {
-                return Levels::Whole;
-            };
+                .filter(|&hi| hi > lo)?;
+            let (version, sealed) = crate::inplace::texture_stamp(start + lo, start + hi)?;
             *dst = (lo, hi, version, sealed);
         }
+        Some(parts)
+    }
+
+    fn refresh_levels(&self, last: &mut Last, written: &[(usize, u64)], previous: u64) -> Levels {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(parts) = self.level_parts() else {
+            return Levels::Whole;
+        };
+        let start = self.memory as usize;
+        let frame = crate::frame::current();
         last.levels.resize(self.footprints.len(), Level::default());
         let mut dirty = 0u32;
         let mut bytes = 0;
@@ -1076,12 +1303,30 @@ impl Staging {
                     && clean
                     && !level.blind
                     && level.version == version
-                    && level.hash.is_some();
+                    && (level.hash.is_some() || level.card);
                 if same && frame.saturating_sub(level.checked) < AUDIT_FRAMES {
                     VERSION_COUNTS[0].fetch_add((hi - lo) as u64, Relaxed);
                     continue;
                 }
+                if crate::detile::on() {
+                    use crate::detile::Cause;
+                    crate::detile::set_cause(if FALLBACK.get() {
+                        Cause::Fallback
+                    } else if previous == 0 && !self.uploaded.load(Relaxed) {
+                        Cause::First
+                    } else if previous == 0 {
+                        Cause::FirstLook
+                    } else if same {
+                        Cause::Audit
+                    } else {
+                        Cause::Written
+                    });
+                }
                 if cached != Some((lo, hi)) {
+                    if crate::detile::on() {
+                        crate::detile::read_by_cpu(hi - lo);
+                    }
+                    crate::um::residency::keep_in_ram(start + lo, hi - lo);
                     crate::host::copy_mapped(
                         tiled[lo..hi].as_mut_ptr(),
                         self.memory.wrapping_add(lo),
@@ -1092,6 +1337,14 @@ impl Staging {
                     cached = Some((lo, hi));
                 }
                 let hash = digest(&tiled[lo..hi]);
+                if level.card {
+                    // Filled by the card (`crate::detile`) with no hash: with
+                    // no write seen since that asking, these are its bytes.
+                    level.card = false;
+                    if same {
+                        level.hash = Some(hash);
+                    }
+                }
                 if level.hash != Some(hash) {
                     if same {
                         level.blind = true;
@@ -1116,6 +1369,9 @@ impl Staging {
         last.print = 0;
         last.partial = None;
         if dirty != 0 {
+            if crate::detile::on() {
+                crate::detile::on_cpu(1, 0);
+            }
             if dirty.count_ones() < self.footprints.len() as u32 {
                 VERSION_COUNTS[1].fetch_add(1, Relaxed);
             }
@@ -1194,13 +1450,43 @@ impl Staging {
     }
 
     fn refresh_timed(&self) -> usize {
+        use crate::detile::Cause;
         let size = self.read;
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        if alone && last.hash.is_some() {
+        let on = crate::detile::on();
+        // Why the CPU reads what it reads below (`crate::detile`'s line): a
+        // fill the card refused at the prelude, a first fill, or a check.
+        let fresh = on && self.fresh(last);
+        let cause = |c: Cause| {
+            if on {
+                crate::detile::set_cause(if FALLBACK.get() {
+                    Cause::Fallback
+                } else if fresh {
+                    Cause::First
+                } else {
+                    c
+                });
+            }
+        };
+        if alone && (last.hash.is_some() || last.unhashed) {
+            if on {
+                crate::detile::checked_quietly();
+            }
             return 0;
+        }
+        // Picked by index for one upload: filled once and never checked
+        // again (above), so a fill by the card (`crate::detile`) holds as
+        // one by the CPU did. (Those our threads fill ahead of the lists
+        // ask `Staging::ahead_on_card` first.)
+        if alone && fresh && !AHEAD_FILL.get() {
+            crate::detile::first_fill(crate::detile::Kind::Picked, size);
+            if self.fill_on_card(last, 0, Track::Picked) {
+                last.unhashed = true;
+                return 0;
+            }
         }
         if !alone
             && let Some((now, written)) =
@@ -1210,9 +1496,33 @@ impl Staging {
                 *last = Last::default();
             }
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                if on {
+                    crate::detile::checked_quietly();
+                }
                 return 0;
             }
+            if fresh {
+                crate::detile::first_fill(crate::detile::Kind::Watched, size);
+            }
+            // A fill the card detiles (`crate::detile`), the first or one
+            // after a write: nothing read here. What it holds is the memory
+            // as the card reads it, after this asking; a write after it has
+            // a later number, and the next check finds it as above.
+            if on && self.fill_on_card(last, now, Track::Watched) {
+                last.asked = now;
+                last.unhashed = true;
+                return 0;
+            }
+            cause(if last.asked == 0 {
+                Cause::FirstLook
+            } else {
+                Cause::Written
+            });
             last.asked = now;
+            crate::um::residency::keep_in_ram(start, size);
+            if on {
+                crate::detile::read_by_cpu(size);
+            }
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
@@ -1235,13 +1545,71 @@ impl Staging {
         // way.
         #[cfg(feature = "diagnostics")]
         let mut blind = false;
+        // The guards saw no write since the last asking (a first hash of a
+        // fill by the card, `Last::unhashed`, is then what it holds).
+        let mut quiet = false;
+        let mut guards_asked = false;
+        // The guards were never asked about it (filled picked by index, or
+        // ahead): its first check.
+        let mut first_look = false;
         if !alone
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, true))
         {
+            if fresh {
+                crate::detile::first_fill(crate::detile::Kind::Guarded, size);
+            }
+            if on && let Some(read) = self.audited_on_card(last, now, &written) {
+                return read;
+            }
+            first_look = last.asked == 0 && last.levels.is_empty();
+            // A fill the card detiles (`crate::detile`): the first, or the
+            // first check of a host copy filled without asking the guards
+            // (which the CPU would read and detile whole). Audited by the
+            // card's probes where it has them; else the guards trusted as
+            // below: levels checked one by one keep their stamps (all
+            // sealed, or the CPU's way), and the first hash taken while no
+            // write was seen is what the card filled.
+            if on && first_look && crate::detile::probes_ready() {
+                if let Some(read) = self.fill_audited_on_card(last, now) {
+                    return read;
+                }
+            } else if on && first_look {
+                let parts = self.level_parts();
+                let sealed =
+                    parts.is_none_or(|parts| parts.iter().take(self.footprints.len()).all(|p| p.3));
+                if !sealed {
+                    if fresh {
+                        crate::detile::refused(crate::detile::Why::Unsealed, size);
+                    }
+                } else if self.fill_on_card(last, now, Track::Guarded) {
+                    let frame = crate::frame::current();
+                    *last = Last::default();
+                    last.asked = now;
+                    last.unhashed = true;
+                    if let Some(parts) = parts {
+                        last.levels = parts
+                            .iter()
+                            .take(self.footprints.len())
+                            .map(|&(_, _, version, _)| Level {
+                                version,
+                                hash: None,
+                                checked: frame,
+                                blind: false,
+                                card: true,
+                            })
+                            .collect();
+                    }
+                    return 0;
+                }
+            }
+            guards_asked = true;
             match self.refresh_levels(last, &written, last.asked) {
                 Levels::Done(bytes) => {
                     last.asked = now;
+                    if on && bytes == 0 {
+                        crate::detile::checked_quietly();
+                    }
                     return bytes;
                 }
                 Levels::Whole => {}
@@ -1250,12 +1618,16 @@ impl Staging {
                 *last = Last::default();
             }
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            quiet = unwritten;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(AUDIT_FRAMES);
             if unwritten && !turn {
+                if on {
+                    crate::detile::checked_quietly();
+                }
                 return 0;
             }
             #[cfg(feature = "diagnostics")]
@@ -1265,6 +1637,24 @@ impl Staging {
         }
         if !last.levels.is_empty() {
             *last = Last::default();
+        }
+        // Neither watched nor guarded: a first fill stays the CPU's
+        // (`crate::detile`). Such memory is no view of ours, so no mapping
+        // of ours shows it to the card (`crate::um::holds`); and its bytes
+        // are hashed at every check anyway.
+        if !guards_asked && !alone && fresh {
+            use crate::detile::Kind;
+            let kind = if !committed(self.memory, size) {
+                Kind::Partial
+            } else if crate::um::lazy::touches(start, size) {
+                Kind::Lazy
+            } else if crate::um::touches_card(start, size) {
+                Kind::Card
+            } else {
+                Kind::Plain
+            };
+            crate::detile::first_fill(kind, size);
+            crate::detile::refused(crate::detile::Why::Untracked, size);
         }
         // A change the guard did not see.
         let found_blind = || {
@@ -1283,11 +1673,22 @@ impl Staging {
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
             if last.partial.is_some_and(|at| frame < at + 30) {
+                if on {
+                    crate::detile::checked_quietly();
+                }
                 return 0;
             }
             last.partial = Some(frame);
+            if on {
+                cause(Cause::Partial);
+                crate::detile::read_by_cpu(size);
+            }
+            crate::um::residency::keep_in_ram(start, size);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            // (Pages gone since a fill by the card: what it holds is not
+            // taken for these bytes.)
+            last.unhashed = false;
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
@@ -1311,13 +1712,31 @@ impl Staging {
             }
             return size;
         }
+        crate::um::residency::keep_in_ram(start, size);
         let window = crate::um::lazy::linear(start, size);
         let scattered = window.is_none() && crate::um::lazy::there(start, size).is_some();
+        if on {
+            cause(if !guards_asked {
+                Cause::Untracked
+            } else if first_look {
+                Cause::FirstLook
+            } else if quiet {
+                Cause::Audit
+            } else {
+                Cause::Written
+            });
+            crate::detile::read_by_cpu(size);
+        }
         if scattered || crate::um::touches_card(start, size) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                if std::mem::take(&mut last.unhashed) && quiet {
+                    last.hash = Some(hash);
+                    last.print = print_of(tiled, Some(hash)).0;
+                    return size;
+                }
                 if last.hash == Some(hash) {
                     return size;
                 }
@@ -1341,6 +1760,13 @@ impl Staging {
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+        // The first hash of a fill by the card while the guards saw no
+        // write since: what the card filled.
+        if std::mem::take(&mut last.unhashed) && quiet {
+            last.hash = Some(hash);
+            last.print = print_of(tiled, Some(hash)).0;
+            return size;
+        }
         if last.hash == Some(hash) {
             return size;
         }
@@ -1353,11 +1779,118 @@ impl Staging {
         size
     }
 
+    /// A fill of a guarded host copy by the card that the card audits too
+    /// (`crate::detile::probe`), by the guards' asking `now`: the probe of
+    /// its memory goes ahead of the fill in the same submission and is what
+    /// the host copy holds. `None` without the card's probe, or if the card
+    /// cannot take the fill (then the CPU's way, as before).
+    fn fill_audited_on_card(&self, last: &mut Last, now: u64) -> Option<usize> {
+        if !crate::detile::probes_ready() {
+            return None;
+        }
+        let (start, size) = (self.memory as usize, self.read);
+        let stamp = crate::inplace::texture_stamp(start, start + size);
+        if !self.fill_on_card(last, now, Track::Guarded) {
+            return None;
+        }
+        *last = Last::default();
+        last.asked = now;
+        last.unhashed = true;
+        last.audit = Some(Audit::new(start, size, now, stamp));
+        Some(0)
+    }
+
+    /// The check of a guarded host copy the card filled and audits
+    /// (`Last::audit`), by the guards' asking `now` that found `written`:
+    /// nothing read on the CPU. A write the guards saw, or a version that
+    /// moved, refills it on the card; so does a probe whose words differ
+    /// from those of what it holds. While neither, it is as it was; a probe
+    /// is asked for every `Audit::every` frames. `None`: no audit (or the
+    /// card can no longer take it): the CPU's way, from scratch.
+    fn audited_on_card(
+        &self,
+        last: &mut Last,
+        now: u64,
+        written: &[(usize, u64)],
+    ) -> Option<usize> {
+        use crate::detile::Probed;
+        let mut audit = last.audit.take()?;
+        let (start, size) = (self.memory as usize, self.read);
+        let frame = crate::frame::current();
+        let stamp = crate::inplace::texture_stamp(start, start + size);
+        let unwritten =
+            written.iter().all(|&(_, w)| w <= last.asked) && stamp.map(|s| s.0) == audit.version;
+        // The words a probe found, if they differ from what it holds.
+        let mut changed = None;
+        if unwritten {
+            if audit.probe.is_some() {
+                // What the card has run is landed by whoever gets there.
+                crate::detile::poll();
+            }
+            match audit.probe.as_ref().map(|p| p.outcome()) {
+                Some(Probed::Waiting) => {}
+                Some(Probed::Failed) => {
+                    // No baseline, or no audit now: the CPU's way.
+                    *last = Last::default();
+                    return None;
+                }
+                Some(Probed::Landed(words)) => {
+                    audit.probe = None;
+                    crate::detile::checked_by_probe();
+                    match &audit.held {
+                        None => audit.held = Some(words),
+                        Some(held) if *held == words => {}
+                        Some(_) => changed = Some(words),
+                    }
+                }
+                None => {
+                    if audit.held.is_some() && frame >= audit.due {
+                        audit.probe = Some(crate::detile::probe(start, size, now));
+                        audit.due = frame + audit.every;
+                    }
+                }
+            }
+            if changed.is_none() {
+                last.asked = now;
+                last.audit = Some(audit);
+                crate::detile::checked_quietly();
+                return Some(0);
+            }
+        }
+        // Written, or found changed: refilled on the card. A probe found the
+        // change: its words are what the refill holds at least (a write after
+        // them is found by the next audit); else a new probe goes ahead of
+        // the refill.
+        if !self.fill_on_card(last, now, Track::Guarded) {
+            *last = Last::default();
+            return None;
+        }
+        if changed.is_some() {
+            self.card_refill
+                .store(2, std::sync::atomic::Ordering::Release);
+        }
+        *last = Last::default();
+        last.asked = now;
+        last.unhashed = true;
+        let mut next = Audit::new(start, size, now, stamp);
+        if let Some(words) = changed {
+            next.probe = None;
+            next.held = Some(words);
+        }
+        last.audit = Some(next);
+        Some(0)
+    }
+
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty_levels
             .store(u32::MAX, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        if crate::detile::on() {
+            // The staging buffer holds all of it now: no fill by the card.
+            self.card.store(false, std::sync::atomic::Ordering::Release);
+            crate::detile::on_cpu(1, 0);
+        }
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1389,9 +1922,12 @@ impl Staging {
         // block of the pool goes on with another texture's.
         let len = (pitch * rows as usize * f.Depth as usize)
             .min(self.bytes.saturating_sub(footprint.Offset) as usize);
+        let Some(buffer) = self.staging_buffer() else {
+            return false;
+        };
         // SAFETY: the subresource's part of the mapped staging buffer.
         let linear = unsafe {
-            std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+            std::slice::from_raw_parts_mut(buffer.data.add(footprint.Offset as usize), len)
         };
         if let Err(e) = self
             .layout
@@ -1400,7 +1936,299 @@ impl Staging {
             tracing::warn!(?e, mip, slice, "texture not detiled");
             return false;
         }
+        if crate::detile::on() {
+            crate::detile::on_cpu(0, len as u64);
+        }
         true
+    }
+
+    /// The subresources of the staging layout, for `crate::detile`.
+    fn subs(&self) -> Vec<crate::detile::Sub> {
+        self.footprints
+            .iter()
+            .zip(&self.rows)
+            .enumerate()
+            .map(|(i, (f, &rows))| {
+                let (mip, slice) = self.part(i);
+                crate::detile::Sub {
+                    mip,
+                    slice,
+                    offset: f.Offset,
+                    row_pitch: u64::from(f.Footprint.RowPitch),
+                    rows,
+                    depth: f.Footprint.Depth,
+                    width: f.Footprint.Width,
+                }
+            })
+            .collect()
+    }
+
+    /// `VICTORY_GPU_DETILE_VERIFY`: the check of a fill by the card into
+    /// `texture` by `asked` (`card_asked`), if one is due now.
+    fn verify(
+        self: &Arc<Self>,
+        texture: &ID3D12Resource,
+        asked: u64,
+    ) -> Option<crate::detile::Verify> {
+        crate::detile::check_due().then(|| {
+            // SAFETY: a live resource.
+            let format = unsafe { texture.GetDesc() }.Format.0 as u32;
+            let staging = self.clone();
+            // A mapping of its memory changed after this: a race.
+            let seq = crate::um::mapping_seq();
+            Box::new(move |got: &[u8], note: &crate::detile::Note| {
+                staging.verify_card(got, format, asked, seq, note)
+            }) as crate::detile::Verify
+        })
+    }
+
+    /// The first fill of a texture picked by index, on an ahead thread's
+    /// compute queue (`texture::ahead`): detiled on the card into the ahead
+    /// ring if it can take it (its place there), the state left as by a fill
+    /// picked by index (never checked again); else `None` and the CPU's way.
+    pub(crate) fn ahead_on_card(
+        self: &Arc<Self>,
+        texture: &ID3D12Resource,
+        work: &mut crate::detile::Work,
+    ) -> Option<u64> {
+        if !crate::detile::on() {
+            return None;
+        }
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.fresh(&last) {
+            return None;
+        }
+        crate::detile::first_fill(crate::detile::Kind::Ahead, self.read);
+        let verify = self.verify(texture, card_asked(0, Track::Picked));
+        match crate::detile::reserve_ahead(
+            work,
+            &self.layout,
+            &self.subs(),
+            self.memory as usize,
+            self.read,
+            self.bytes,
+            verify,
+        ) {
+            Ok(at) => {
+                last.unhashed = true;
+                Some(at)
+            }
+            Err(why) => {
+                crate::detile::refused(why, self.read);
+                None
+            }
+        }
+    }
+
+    /// The staging buffer, made now if it was left for later (`None`: no
+    /// memory for it now).
+    fn staging_buffer(&self) -> Option<&Buffer> {
+        if let Some(buffer) = self.buffer.get() {
+            return Some(buffer);
+        }
+        let made = stage(self.bytes, self.named)?;
+        // Another thread may have made one first: then this one goes back.
+        if self.buffer.set(made).is_ok() {
+            use std::sync::atomic::Ordering::Relaxed;
+            STAGED[0].fetch_add(1, Relaxed);
+            STAGED[1].fetch_add(self.bytes, Relaxed);
+        }
+        self.buffer.get()
+    }
+
+    /// No fill of the host copy yet, nor any look at its memory: the first
+    /// fill is what the next refresh does.
+    fn fresh(&self, last: &Last) -> bool {
+        !self.uploaded.load(std::sync::atomic::Ordering::Acquire) && last.untouched()
+    }
+
+    /// Whether a fill of the whole host copy, the first or one after a write,
+    /// by asking `asked` of what `track` says (0 for a texture picked by
+    /// index, which asks nothing), is detiled on the card (`crate::detile`)
+    /// by the prelude that uploads it. For a first fill why not is counted;
+    /// the CPU then does it, as without the switch.
+    fn fill_on_card(&self, last: &Last, asked: u64, track: Track) -> bool {
+        use std::sync::atomic::Ordering::Release;
+        // Not for a fill the card was to do and refused at the prelude
+        // (`Staging::fill_on_cpu`): that one is the CPU's, now, into the
+        // staging buffer its copies read. (Taken for the card again, the
+        // copies read a staging buffer nothing filled.)
+        if !crate::detile::on() || FALLBACK.get() {
+            return false;
+        }
+        let first = self.fresh(last);
+        if !first && !crate::detile::refills() {
+            return false;
+        }
+        if track == Track::Picked && !crate::detile::picked() {
+            return false;
+        }
+        match crate::detile::eligible(&self.layout, self.memory as usize, self.read) {
+            Ok(()) => {
+                if !first {
+                    crate::detile::refill();
+                }
+                self.card_refill.store(u8::from(!first), Release);
+                self.card_asked.store(card_asked(asked, track), Release);
+                self.dirty_levels.store(u32::MAX, Release);
+                self.dirty.store(true, Release);
+                self.card.store(true, Release);
+                true
+            }
+            Err(why) => {
+                if first {
+                    crate::detile::refused(why, self.read);
+                }
+                false
+            }
+        }
+    }
+
+    /// A first fill the card was to detile goes the CPU's way after all (at
+    /// the prelude, `crate::detile` refused it): the texture is checked from
+    /// scratch now, as a first fill without the switch, into the staging
+    /// buffer the prelude's copies then read. (Its upload is this one.)
+    fn fill_on_cpu(&self) {
+        use std::sync::atomic::Ordering::Release;
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
+        FALLBACK.set(true);
+        self.refresh();
+        FALLBACK.set(false);
+        self.dirty.store(false, Release);
+        self.dirty_levels.store(0, Release);
+    }
+
+    /// `VICTORY_GPU_DETILE_VERIFY`: `got`, what the card's fill by asking
+    /// `asked` wrote into its ring slice (laid out as the staging buffer),
+    /// against the CPU's detile of the memory as it is now; not compared if
+    /// a write was seen since that asking. A difference with the memory
+    /// changing under the check (a mapping of it changed since mapping
+    /// change `seq`, or a second read on the CPU differs from the first) is
+    /// a race; any other is logged with the texture (mode, DXGI format
+    /// `format`, size, mip, the first difference and how many bytes of the
+    /// subresource differ, over what span).
+    fn verify_card(
+        &self,
+        got: &[u8],
+        format: u32,
+        asked: u64,
+        seq: u64,
+        note: &crate::detile::Note,
+    ) -> crate::detile::Checked {
+        use crate::detile::Checked;
+        let (start, size) = (self.memory as usize, self.read);
+        let (asked, track) = card_asked_of(asked);
+        // A texture picked by index asked nothing: compared all the same,
+        // a difference told apart (the memory may have been written since).
+        let tracked = track != Track::Picked;
+        let unwritten = !tracked
+            || crate::watch::writes(start, start + size, track == Track::Guarded)
+                .is_some_and(|(_, written)| written.iter().all(|&(_, w)| w <= asked));
+        if !unwritten || got.len() as u64 != self.bytes {
+            return Checked::Written;
+        }
+        let n = self.layout.desc.element_bytes as usize;
+        with_read(size, |tiled| {
+            crate::host::copy_mapped(tiled.as_mut_ptr(), self.memory, size, false);
+            let mut expected = vec![0u8; self.bytes as usize];
+            for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+                let (mip, slice) = self.part(i);
+                let pitch = footprint.Footprint.RowPitch as usize;
+                let at = footprint.Offset as usize;
+                let len = (pitch * rows as usize * footprint.Footprint.Depth as usize)
+                    .min(expected.len().saturating_sub(at));
+                if self
+                    .layout
+                    .detile(
+                        tiled,
+                        mip,
+                        slice,
+                        &mut expected[at..at + len],
+                        pitch,
+                        pitch * rows as usize,
+                    )
+                    .is_err()
+                {
+                    return Checked::Written;
+                }
+                let m = self.layout.mips[mip as usize];
+                let width = m.width as usize * n;
+                // The texels of the subresource that differ: how many, the
+                // first, the last.
+                let mut differ = 0usize;
+                let mut first = None;
+                let mut last_at = 0;
+                for z in 0..m.depth as usize {
+                    for y in 0..m.height as usize {
+                        let row = at + z * pitch * rows as usize + y * pitch;
+                        for k in 0..width {
+                            if got[row + k] != expected[row + k] {
+                                differ += 1;
+                                first.get_or_insert((row + k, y, k));
+                                last_at = row + k;
+                            }
+                        }
+                    }
+                }
+                let Some((offset, row, in_row)) = first else {
+                    continue;
+                };
+                // The memory changing under the check: a mapping of it
+                // changed, or the CPU reads it again otherwise.
+                let remapped = crate::um::remapped_since(seq, start, size);
+                let again = !remapped && {
+                    let mut second = vec![0u8; size];
+                    crate::host::copy_mapped(second.as_mut_ptr(), self.memory, size, false);
+                    second != *tiled
+                };
+                let moved = crate::um::card_pages_in(start, size) != note.card_pages;
+                if remapped || again {
+                    tracing::debug!(
+                        memory = format_args!("{start:#x}"),
+                        mip,
+                        remapped,
+                        path = ?note.path,
+                        revealed = note.revealed,
+                        moved,
+                        "VICTORY_GPU_DETILE_VERIFY: the memory changed under the check (a race, not compared)"
+                    );
+                    return Checked::Raced;
+                }
+                tracing::error!(
+                    swizzle = self.layout.desc.swizzle.0,
+                    format,
+                    width = self.layout.desc.width,
+                    height = self.layout.desc.height,
+                    layers = self.layout.desc.depth,
+                    element_bytes = n,
+                    mips = self.layout.desc.mips,
+                    first_tail_mip = self.layout.first_tail_mip,
+                    mip,
+                    slice,
+                    row,
+                    offset,
+                    in_row,
+                    card = got[offset],
+                    cpu = expected[offset],
+                    differing_bytes = differ,
+                    span = last_at + 1 - offset,
+                    card_zero = got[offset..=last_at].iter().all(|&b| b == 0),
+                    cpu_zero = expected[offset..=last_at].iter().all(|&b| b == 0),
+                    memory = format_args!("{start:#x}"),
+                    tracked,
+                    path = ?note.path,
+                    revealed = note.revealed,
+                    moved,
+                    "VICTORY_GPU_DETILE_VERIFY: the card's detile differs from the CPU's (the memory read the same twice)"
+                );
+                return if tracked {
+                    Checked::Differed
+                } else {
+                    Checked::DifferedUntracked
+                };
+            }
+            Checked::Same
+        })
     }
 }
 
@@ -1853,32 +2681,27 @@ fn staging(
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
-        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
-        None => {
-            if crate::residency::upload_refused() {
-                crate::residency::note_staging_deferred();
-                return None;
-            }
-            let (buffer, data) = host.texture_staging(total)?;
-            crate::host::name(&buffer, || {
-                format!(
-                    "staging of {resource:?} {}x{}x{} f{}",
-                    d.Width, d.Height, d.DepthOrArraySize, d.Format.0
-                )
-            });
-            (None, buffer, 0, data)
-        }
-    };
+    let named = (
+        resource as usize,
+        d.Width,
+        d.Height,
+        d.DepthOrArraySize,
+        d.Format.0,
+    );
+    // With `VICTORY_GPU_DETILE=1` the buffer is made when something first
+    // needs it (`Staging::staging_buffer`): a texture the card fills may
+    // never.
+    let buffer = std::sync::OnceLock::new();
+    if !crate::detile::on() {
+        let _ = buffer.set(stage(total, named)?);
+        STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    }
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
-    STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
         buffer,
-        base,
+        named,
         from_recheck: Default::default(),
-        _piece: piece,
-        data,
         footprints,
         rows,
         layout,
@@ -1898,9 +2721,104 @@ fn staging(
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
+        card: std::sync::atomic::AtomicBool::new(false),
+        card_asked: std::sync::atomic::AtomicU64::new(0),
+        card_refill: std::sync::atomic::AtomicU8::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod card_fill_tests {
+    use super::{AUDIT_FRAMES, Audit, Digest, Last, Level, Track, card_asked, card_asked_of};
+
+    /// The card's audit of a guarded fill: every `AUDIT_FRAMES` frames where
+    /// all views are guarded, every frame where not (the CPU hashed those at
+    /// every check); the version kept; a probe asked for ahead of the fill,
+    /// failed at once where the card has no probe (here: no card), which
+    /// sends the texture the CPU's way at its next check. And an audited
+    /// host copy is no first fill any more.
+    #[test]
+    fn an_audit_goes_by_the_stamp_and_fails_without_a_card() {
+        let sealed = Audit::new(0x1_0000, 4096, 9, Some((7, true)));
+        assert_eq!((sealed.every, sealed.version), (AUDIT_FRAMES, Some(7)));
+        assert!(sealed.held.is_none());
+        assert!(matches!(
+            sealed.probe.as_ref().map(|p| p.outcome()),
+            Some(crate::detile::Probed::Failed)
+        ));
+        let open = Audit::new(0x1_0000, 4096, 9, Some((7, false)));
+        assert_eq!(open.every, 1);
+        let unknown = Audit::new(0x1_0000, 4096, 9, None);
+        assert_eq!((unknown.every, unknown.version), (1, None));
+        let audited = Last {
+            asked: 9,
+            unhashed: true,
+            audit: Some(sealed),
+            ..Last::default()
+        };
+        assert!(!audited.untouched());
+    }
+
+    /// The asking a fill by the card went by, and what it was asked of,
+    /// come back as they went in, also at the largest asking numbers.
+    #[test]
+    fn a_fills_asking_and_track_come_back() {
+        for track in [Track::Watched, Track::Guarded, Track::Picked] {
+            for asked in [0, 1, 77, (1 << 62) - 1] {
+                assert_eq!(card_asked_of(card_asked(asked, track)), (asked, track));
+            }
+        }
+    }
+
+    /// What each fill by the card leaves is no first fill any more: the
+    /// next refresh checks it (or, picked by index, leaves it), and never
+    /// fills it again as a first fill.
+    #[test]
+    fn a_fill_by_the_card_is_no_first_fill_after() {
+        assert!(Last::default().untouched());
+        // Picked by index.
+        let picked = Last {
+            unhashed: true,
+            ..Last::default()
+        };
+        assert!(!picked.untouched());
+        assert!(
+            picked.hash.is_some() || picked.unhashed,
+            "not checked again"
+        );
+        // Write-watched and guarded-whole: the asking.
+        let watched = Last {
+            asked: 5,
+            unhashed: true,
+            ..Last::default()
+        };
+        assert!(!watched.untouched());
+        // Guarded level by level: the stamps.
+        let levels = Last {
+            asked: 5,
+            unhashed: true,
+            levels: vec![
+                Level {
+                    version: 3,
+                    hash: None,
+                    checked: 10,
+                    blind: false,
+                    card: true,
+                };
+                2
+            ],
+            ..Last::default()
+        };
+        assert!(!levels.untouched());
+        // A CPU fill.
+        let cpu = Last {
+            hash: Some(Digest(1)),
+            ..Last::default()
+        };
+        assert!(!cpu.untouched());
+    }
 }
 
 #[cfg(test)]

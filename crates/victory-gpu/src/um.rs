@@ -376,6 +376,79 @@ pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
     }
 }
 
+/// [`gpu_at`] for memory the card reads once now and then, a texture's the
+/// detile on the card reads (`crate::detile`): its pages are shown to the
+/// card but not heated, so the residency does not move them to the card's
+/// memory for that read alone. `None` too once title memory was refused.
+pub(crate) fn gpu_at_cold(at: u64, len: u64) -> Option<u64> {
+    if REFUSED.load(Ordering::Acquire) || !covers(at, len) {
+        return None;
+    }
+    let chunk = (at as usize - SPACE.0) / STRIDE;
+    let base = (SPACE.0 + chunk * STRIDE) as u64;
+    if at - base + len > CHUNK as u64 {
+        return None;
+    }
+    match MIRROR_GPU.get(chunk)?.load(Ordering::Acquire) {
+        0 => None,
+        gpu => {
+            lazy::want(at as usize, len as usize);
+            residency::cold_read(at as usize, len as usize);
+            Some(gpu + (at - base))
+        }
+    }
+}
+
+/// How many 4 KiB pages of `[at, at + len)` are in the card's memory now
+/// (the residency moves pages between it and the PC's): for the detile's
+/// verify (`crate::detile::Note`).
+pub(crate) fn card_pages_in(at: usize, len: usize) -> usize {
+    let a = at.max(SPACE.0).max(VRAM_LOW.load(Ordering::Relaxed));
+    let b = at
+        .saturating_add(len)
+        .min(SPACE.1)
+        .min(VRAM_HIGH.load(Ordering::Relaxed));
+    if a >= b {
+        return 0;
+    }
+    pte_words(a, b)
+        .map(|(i, mask)| (VRAM_PTES[i].load(Ordering::Acquire) & mask).count_ones() as usize)
+        .sum()
+}
+
+/// The number of the last change of a mapping of title memory (`alias`,
+/// `unalias`, a lazy binding), for [`remapped_since`].
+pub(crate) fn mapping_seq() -> u64 {
+    get().map_or(0, |um| um.state().seq)
+}
+
+/// Whether a mapping of `[at, at + len)` changed after change `seq` of
+/// [`mapping_seq`] (`true` too where that can no longer be told: the record
+/// of changes is that much shorter).
+pub(crate) fn remapped_since(seq: u64, at: usize, len: usize) -> bool {
+    let Some(um) = get() else {
+        return false;
+    };
+    let state = um.state();
+    if state.seq == seq {
+        return false;
+    }
+    if state
+        .changed
+        .front()
+        .is_none_or(|&(first, _, _)| first > seq + 1)
+    {
+        return true;
+    }
+    let end = at.saturating_add(len);
+    state
+        .changed
+        .iter()
+        .rev()
+        .take_while(|&&(n, _, _)| n > seq)
+        .any(|&(_, a, l)| a < end && at < a.saturating_add(l))
+}
+
 pub(crate) fn mirror_at(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     if !covers(at, len) {
         return None;
@@ -507,12 +580,18 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    Some((
-        kind as u32,
-        reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
-    ))
+    let default_room = reached
+        .saturating_sub(CARD_KEPT_FOR_HOST)
+        .max(CARD_FOR_TITLE_AT_LEAST);
+    let room = std::env::var("VICTORY_CARD_TITLE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(default_room, |mb| {
+            (mb << 20)
+                .min(reached.saturating_sub(4 << 30))
+                .max(CARD_FOR_TITLE_AT_LEAST)
+        });
+    Some((kind as u32, room))
 }
 
 fn load() -> Option<Um> {

@@ -127,6 +127,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
             && !s.uploaded.load(Relaxed)
             && s.once.load(Relaxed)
             && (!crate::um::touches_card(s.memory as usize, s.read))
+            // `VICTORY_GPU_DETILE_AHEAD=0`: what the card can fill is left
+            // to the lists, which have it detiled there (`crate::detile`).
+            && !(crate::detile::ahead_to_lists()
+                && crate::detile::eligible(&s.layout, s.memory as usize, s.read).is_ok())
     }) else {
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
@@ -182,7 +186,9 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
 }
 
-/// The copy queue and its threads, made on first use.
+/// The copy queue and its threads, made on first use. With
+/// `VICTORY_GPU_DETILE=1` a compute queue: the card detiles there what it
+/// can take (`crate::detile`), and the copies follow in the same list.
 fn workers() -> Option<&'static ID3D12CommandQueue> {
     /// Free-threaded.
     struct Queue(ID3D12CommandQueue);
@@ -194,17 +200,22 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
     WORKERS
         .get_or_init(|| {
             let host = crate::host::host()?;
+            let kind = if crate::detile::ahead_queue() {
+                D3D12_COMMAND_LIST_TYPE_COMPUTE
+            } else {
+                D3D12_COMMAND_LIST_TYPE_COPY
+            };
             // SAFETY: plain object creation.
             let queue: ID3D12CommandQueue = unsafe {
                 host.device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                        Type: kind,
                         ..Default::default()
                     })
                     .ok()?
             };
             for n in 0..2 {
-                let worker = Worker::new(&host.device, queue.clone()).ok()?;
+                let worker = Worker::new(&host.device, queue.clone(), kind).ok()?;
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
                     .spawn(move || worker.work())
@@ -221,25 +232,33 @@ struct Worker {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+    /// On a compute queue (`crate::detile`): fills detiled on the card, and
+    /// the textures moved to the copy state and back by hand (a texture a
+    /// compute queue copies into keeps that state).
+    compute: bool,
 }
 
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
 unsafe impl Send for Worker {}
 
 impl Worker {
-    fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
+    fn new(
+        device: &ID3D12Device,
+        queue: ID3D12CommandQueue,
+        kind: D3D12_COMMAND_LIST_TYPE,
+    ) -> windows::core::Result<Worker> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator =
-                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
             let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                device.CreateCommandList(0, kind, &allocator, None)?;
             list.Close()?;
             Ok(Worker {
                 queue,
                 allocator,
                 list,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                compute: kind == D3D12_COMMAND_LIST_TYPE_COMPUTE,
             })
         }
     }
@@ -271,16 +290,63 @@ impl Worker {
     }
 
     fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
-        }
+        // A fill the card can take is detiled on it in this list
+        // (`crate::detile`), into a slice of the ahead ring; the others are
+        // the CPU's, into the staging buffer, as before. Either way the
+        // texture is there when this list has run (waited for below), before
+        // `finish` lets the lists sample it: no later than before.
+        let mut work = crate::detile::Work::default();
+        super::AHEAD_FILL.set(true);
+        let from: Vec<Option<u64>> = jobs
+            .iter()
+            .map(|job| {
+                let at = if self.compute {
+                    job.staging.ahead_on_card(&job.copy.texture, &mut work)
+                } else {
+                    None
+                };
+                if at.is_none() {
+                    job.staging.refresh();
+                }
+                at
+            })
+            .collect();
+        super::AHEAD_FILL.set(false);
+        let mut held = None;
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
-            for job in jobs {
-                job.record(&self.list);
+            let ring = if work.is_empty() {
+                None
+            } else {
+                held = crate::detile::record_ahead(&self.list, work);
+                crate::detile::ahead_ring().filter(|_| held.is_some())
+            };
+            let states = |before, after| -> Vec<D3D12_RESOURCE_BARRIER> {
+                jobs.iter()
+                    .map(|job| crate::host::transition(&job.copy.texture, before, after))
+                    .collect()
+            };
+            if self.compute {
+                self.list.ResourceBarrier(&states(
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                ));
+            }
+            for (job, at) in jobs.iter().zip(&from) {
+                let from = ring.as_ref().zip(*at);
+                job.record(&self.list, from);
+            }
+            if self.compute {
+                self.list.ResourceBarrier(&states(
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if ring.is_some() {
+                crate::detile::record_ahead_after(&self.list);
             }
             self.list.Close()?;
             let sent = crate::clock::Instant::now();
@@ -289,6 +355,9 @@ impl Worker {
             // (Without an event: this waits.)
             self.fence
                 .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            if let Some(held) = held {
+                crate::detile::ahead_done(held);
+            }
             if super::ledger::on() {
                 super::ledger::batch(sent.elapsed().as_micros() as u64);
                 for job in jobs {
@@ -305,10 +374,27 @@ impl Worker {
 }
 
 impl Job {
+    /// Records the copies into the texture: from the staging buffer, or from
+    /// `from` (the ahead ring and the fill's place in it, `crate::detile`),
+    /// laid out the same.
+    ///
     /// # Safety
-    /// `list` is an open copy list, and the job lives until it has run.
-    unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+    /// `list` is an open copy (or compute) list, and the job lives until it
+    /// has run.
+    unsafe fn record(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        from: Option<(&ID3D12Resource, u64)>,
+    ) {
         let (s, texture) = (&self.staging, &self.copy.texture);
+        // (Made by the refresh before, if not with the staging state.)
+        let (source, base) = match from {
+            Some(from) => from,
+            None => match s.staging_buffer() {
+                Some(buffer) => (&buffer.buffer, buffer.base),
+                None => return,
+            },
+        };
         for (i, footprint) in s.footprints.iter().enumerate() {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -320,11 +406,11 @@ impl Job {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&s.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(source) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: s.base + footprint.Offset,
+                        Offset: base + footprint.Offset,
                         ..*footprint
                     },
                 },

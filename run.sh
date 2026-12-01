@@ -2,8 +2,8 @@
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 mode=$1; shift
 case "$mode" in
-  shaders|warm|play) ;;
-  *) echo "usage: run.sh shaders|warm|play [VAR=value...]"; exit 1;;
+  shaders|warm|warm-all|play) ;;
+  *) echo "usage: run.sh shaders|warm|warm-all|play [VAR=value...]"; exit 1;;
 esac
 if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
 if [ -z "${EXE:-}" ]; then
@@ -63,7 +63,11 @@ cd "$root"
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
   warm) args=(warm --used);;
+  warm-all) args=(warm);;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
+# CPUS (a taskset list, 0-15): only these processors, for all of it.
+only=()
+if [ -n "${CPUS:-}" ]; then only=(taskset -c "$CPUS"); fi
 exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
-  unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+  "${only[@]}" unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"

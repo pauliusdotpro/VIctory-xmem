@@ -530,6 +530,15 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             return r;
         }
     }
+    // one of those as it is replaced, taken by Windows for another instruction: run again
+    // SAFETY: as above.
+    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_PRIV_INSTRUCTION {
+        // SAFETY: as above.
+        let r = crate::console_insn::rerun_replaced(unsafe { &*(*info).ContextRecord });
+        if r != 0 {
+            return r;
+        }
+    }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION

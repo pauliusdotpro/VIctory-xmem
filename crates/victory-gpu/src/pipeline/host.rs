@@ -537,8 +537,80 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+/// Why [`HostPipeline::new`] gave no host pipeline, for the counts of dropped
+/// draws (`super::DropReason`) and for `make`, which asks again for one the
+/// host refused only for want of memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum Refusal {
+    /// None of the others: no host device, or a part that was not there.
+    Other = 0,
+    /// Stages or state we make no host pipeline for.
+    Unsupported,
+    /// One of its shaders does not translate.
+    Untranslated,
+    /// The host refused its root signature.
+    RootSignature,
+    /// The host refused the pipeline itself.
+    Pipeline,
+    /// On the list of those the driver's compiler crashed on (set by `make`).
+    WarmBad,
+}
+
+impl Refusal {
+    pub(crate) fn from_u8(n: u8) -> Refusal {
+        match n {
+            1 => Refusal::Unsupported,
+            2 => Refusal::Untranslated,
+            3 => Refusal::RootSignature,
+            4 => Refusal::Pipeline,
+            5 => Refusal::WarmBad,
+            _ => Refusal::Other,
+        }
+    }
+}
+
+thread_local! {
+    /// Why the last [`HostPipeline::new`] on this thread gave nothing, and
+    /// whether the host refused it only for want of memory, with the device
+    /// still there.
+    static REFUSAL: std::cell::Cell<(Refusal, bool)> =
+        const { std::cell::Cell::new((Refusal::Other, false)) };
+}
+
+/// Why the last [`HostPipeline::new`] on this thread gave nothing (see
+/// [`Refusal`]), and whether only for want of memory.
+pub(crate) fn take_refusal() -> (Refusal, bool) {
+    REFUSAL.replace((Refusal::Other, false))
+}
+
+/// `E_OUTOFMEMORY`, as the host returns it.
+const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+/// `D3DERR_OUTOFVIDEOMEMORY`, which older runtimes return for video memory.
+const D3DERR_OUTOFVIDEOMEMORY: i32 = 0x8876_017C_u32 as i32;
+
+/// Whether `hr` says the host had no memory just then, rather than that the
+/// pipeline cannot be made. vkd3d-proton returns `E_OUTOFMEMORY` both for
+/// `VK_ERROR_OUT_OF_HOST_MEMORY` and `VK_ERROR_OUT_OF_DEVICE_MEMORY` from the
+/// driver (`hresult_from_vk_result`) and for its own failed allocations;
+/// Windows drivers return it too. A removed device (`DXGI_ERROR_DEVICE_*`) is
+/// not among these: nothing is made on it again.
+pub(crate) fn is_out_of_memory(hr: i32) -> bool {
+    hr == E_OUTOFMEMORY || hr == D3DERR_OUTOFVIDEOMEMORY
+}
+
+/// Notes that the host refused the pipeline at `refusal` with `e`; for want of
+/// memory only while the device is still there.
+fn host_refused(host: &crate::host::Host, refusal: Refusal, e: &windows::core::Error) {
+    let out_of_memory = is_out_of_memory(e.code().0)
+        // SAFETY: a plain query of the device.
+        && unsafe { host.device.GetDeviceRemovedReason() }.is_ok();
+    REFUSAL.set((refusal, out_of_memory));
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+    REFUSAL.set((Refusal::Unsupported, false));
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -555,6 +627,7 @@ impl HostPipeline {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
+        REFUSAL.set((Refusal::Other, false));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -592,7 +665,10 @@ impl HostPipeline {
         {
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
             for (s, _) in &stages {
-                s.translated()?;
+                if s.translated().is_none() {
+                    REFUSAL.set((Refusal::Untranslated, false));
+                    return None;
+                }
             }
         }
         let host = host()?;
@@ -746,6 +822,7 @@ impl HostPipeline {
                 Ok(root) => root,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host root signature refused");
+                    host_refused(host, Refusal::RootSignature, &e);
                     return None;
                 }
             };
@@ -784,6 +861,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
+                    host_refused(host, Refusal::Pipeline, &e);
                     return None;
                 }
             };
@@ -847,6 +925,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
+                    host_refused(host, Refusal::Pipeline, &e);
                     return None;
                 }
             };
@@ -966,6 +1045,7 @@ impl HostPipeline {
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
+                host_refused(host, Refusal::Pipeline, &e);
                 return None;
             }
         };

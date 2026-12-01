@@ -28,7 +28,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::Shader;
-use super::host::{GraphicsState, HostPipeline};
+use super::host::{GraphicsState, HostPipeline, Refusal};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -44,6 +44,17 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// Why it has no host pipeline once `made` holds none ([`Refusal`] as a
+    /// number), for the counts of dropped draws.
+    refusal: AtomicU8,
+    /// How many times the host refused it for want of memory and it was put
+    /// off to be asked again ([`OUT_OF_MEMORY_RETRIES`]); while `made` is
+    /// empty and this is not 0, it waits for [`Self::retry_at`] and no draw
+    /// waits for it.
+    oom_tries: AtomicU8,
+    /// When (`crate::host::now_ms`) it is asked for again after a refusal for
+    /// want of memory.
+    retry_at: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -75,6 +86,9 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            refusal: AtomicU8::new(Refusal::Other as u8),
+            oom_tries: AtomicU8::new(0),
+            retry_at: AtomicU64::new(0),
         }
     }
 
@@ -94,10 +108,10 @@ impl Pending {
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
-            let made = if is_bad_key(&self.key) {
+            let (made, refusal, out_of_memory) = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
-                None
+                (None, Refusal::WarmBad, false)
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
@@ -105,14 +119,98 @@ impl Pending {
                     HostPipeline::new(&self.shaders, self.graphics.as_deref())
                 });
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-                made
+                let (refusal, out_of_memory) = super::host::take_refusal();
+                (made, refusal, out_of_memory)
             };
-            let _ = self.made.set(made);
+            let tries = self.oom_tries.load(Ordering::Relaxed);
+            // The host refused it only for want of memory: not recorded for the
+            // run, asked for again later, a few times (see `retry_after`).
+            match retry_after(made.is_none() && out_of_memory, tries, oom_retry_on()) {
+                Some(wait) => self.put_off(wait, tries + 1),
+                None => {
+                    self.refusal.store(refusal as u8, Ordering::Relaxed);
+                    let _ = self.made.set(made);
+                }
+            }
         }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+
+    /// The host refused it for want of memory: it is asked for again `wait` ms
+    /// from now by the next draw that uses it, try `tries`. Until then its
+    /// draws are dropped without waiting.
+    fn put_off(&self, wait: u64, tries: u8) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                shaders = ?self.shaders,
+                so_far = n,
+                tries,
+                "host pipeline refused for want of memory: it is asked for again {wait} ms later \
+                 (at most {OUT_OF_MEMORY_RETRIES} times), its draws are dropped until then"
+            );
+        }
+        self.retry_at
+            .store(crate::host::now_ms() + wait, Ordering::Relaxed);
+        self.oom_tries.store(tries, Ordering::Release);
+        // Last: a draw may queue it again from here on.
+        self.queue_state.store(NOT_QUEUED, Ordering::Release);
+    }
+
+    /// Whether it is put off after a refusal for want of memory: nobody waits
+    /// for it, its draws are dropped until it is asked for again and made.
+    fn put_off_now(&self) -> bool {
+        self.made.get().is_none() && self.oom_tries.load(Ordering::Acquire) > 0
+    }
+}
+
+/// How many times a pipeline the host refused for want of memory is asked for
+/// again before the refusal is recorded for the run. A world's streaming runs
+/// the memory out for a few seconds (VIctory-NVIDIA 0224c277: 451 pipelines
+/// refused `0x8007000e` in such a burst stayed refused for the run, and 322
+/// draws a frame were dropped); a card that is really full is not turned into
+/// a compile loop.
+const OUT_OF_MEMORY_RETRIES: u8 = 3;
+
+/// The wait before the first retry; each one after waits twice as long as the
+/// one before (1, 2, 4 s): seven seconds over all, longer than the bursts seen.
+const RETRY_AFTER_MS: u64 = 1000;
+
+/// `VICTORY_PIPELINE_OOM_RETRY=0`: a pipeline the host refused for want of
+/// memory stays refused for the run, as before.
+fn oom_retry_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_OOM_RETRY").is_none_or(|v| v != "0"))
+}
+
+/// How long to put off a build that gave nothing before it is asked for again,
+/// `None` to record it for the run: only a refusal for want of memory
+/// (`out_of_memory`), with the retries on, and `tries` (put off so far) short of
+/// [`OUT_OF_MEMORY_RETRIES`].
+fn retry_after(out_of_memory: bool, tries: u8, on: bool) -> Option<u64> {
+    (out_of_memory && on && tries < OUT_OF_MEMORY_RETRIES).then(|| RETRY_AFTER_MS << tries)
+}
+
+/// Why a draw of `p` finds no host pipeline (`super::DropReason`); `None` if
+/// it has one, and its draw was dropped for something else.
+pub(crate) fn drop_reason(p: &Pending) -> Option<super::DropReason> {
+    use super::DropReason as D;
+    Some(match p.made.get() {
+        Some(Some(_)) => return None,
+        None if p.oom_tries.load(Ordering::Relaxed) > 0 => D::OutOfMemoryRetry,
+        None => D::NotReady,
+        Some(None) => match Refusal::from_u8(p.refusal.load(Ordering::Relaxed)) {
+            Refusal::Untranslated => D::Untranslated,
+            Refusal::RootSignature => D::RootSignature,
+            Refusal::Pipeline => D::Pipeline,
+            Refusal::WarmBad => D::WarmBad,
+            Refusal::Unsupported => D::Unsupported,
+            Refusal::Other => D::Other,
+        },
+    })
 }
 
 /// Pipelines not made for being on the list of those the driver's compiler
@@ -309,6 +407,7 @@ fn lost(slot: usize) {
             let _ = writeln!(f, "{} ended the compiler in a run: {:?}", p.key, p.shaders);
         }
     }
+    p.refusal.store(Refusal::WarmBad as u8, Ordering::Relaxed);
     let _ = p.made.set(None);
     if p.was_slow.swap(false, Ordering::Relaxed) {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -334,6 +433,10 @@ fn lost(slot: usize) {
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
+        None if p.put_off_now() => Some(format!(
+            "refused for want of memory, asked again later {:?}",
+            p.shaders
+        )),
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
@@ -404,18 +507,33 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
-        start(p, REQUESTED);
+    if p.made.get().is_none() && ask(p) {
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
 }
 
+/// Queues `p` for a worker; whether to wait for it. One the host refused for
+/// want of memory is queued again only once its time has come, and nobody
+/// waits for it: a wait of the frame's budget each frame for a pipeline that
+/// may be refused again would hold every frame up.
+fn ask(p: &Arc<Pending>) -> bool {
+    if p.oom_tries.load(Ordering::Acquire) > 0 {
+        if crate::host::now_ms() >= p.retry_at.load(Ordering::Relaxed) {
+            start(p, REQUESTED);
+        }
+        return false;
+    }
+    start(p, REQUESTED);
+    true
+}
+
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    start(p, REQUESTED);
-    join(p, Duration::from_secs(8));
+    if ask(p) {
+        join(p, Duration::from_secs(8));
+    }
     p.made.get().is_some_and(|made| made.is_some())
 }
 
@@ -423,7 +541,7 @@ fn join(p: &Pending, budget: Duration) {
     let (lock, done) = &DONE;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     let _ = done
-        .wait_timeout_while(held, budget, |_| p.made.get().is_none())
+        .wait_timeout_while(held, budget, |_| p.made.get().is_none() && !p.put_off_now())
         .unwrap_or_else(|e| e.into_inner());
 }
 
@@ -431,7 +549,7 @@ pub(crate) fn ready_for_dispatch(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = ready(p) {
         return Some(made);
     }
-    if p.made.get().is_some() || p.graphics.is_some() || p.shaders.is_empty() {
+    if p.made.get().is_some() || p.put_off_now() || p.graphics.is_some() || p.shaders.is_empty() {
         return None;
     }
     const MOST: Duration = Duration::from_secs(8);
@@ -530,7 +648,8 @@ fn wait(p: &Pending, frame: u64) {
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    // (Put off for want of memory while it was waited for: no longer waited.)
+    while p.made.get().is_none() && !p.put_off_now() {
         let left = {
             let mut waited = waited_of.lock().unwrap_or_else(|e| e.into_inner());
             let waited = waited.as_mut().expect("set above");
@@ -935,5 +1054,80 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    /// A refusal for want of memory is asked for again three times, 1, 2 and
+    /// 4 s apart; any other refusal, or one with the retries off, is recorded
+    /// at once.
+    #[test]
+    fn a_refusal_for_want_of_memory_is_asked_for_again_three_times() {
+        assert_eq!(retry_after(true, 0, true), Some(1000));
+        assert_eq!(retry_after(true, 1, true), Some(2000));
+        assert_eq!(retry_after(true, 2, true), Some(4000));
+        assert_eq!(retry_after(true, 3, true), None);
+        assert_eq!(retry_after(true, 200, true), None);
+        assert_eq!(retry_after(false, 0, true), None);
+        assert_eq!(retry_after(true, 0, false), None);
+    }
+
+    /// Only "no memory just then" counts as such; a removed device does not.
+    #[test]
+    fn only_out_of_memory_results_are_retried() {
+        use super::super::host::is_out_of_memory;
+        assert!(is_out_of_memory(0x8007_000E_u32 as i32));
+        assert!(is_out_of_memory(0x8876_017C_u32 as i32));
+        assert!(!is_out_of_memory(0x8007_0057_u32 as i32)); // E_INVALIDARG
+        assert!(!is_out_of_memory(0x8000_4005_u32 as i32)); // E_FAIL
+        assert!(!is_out_of_memory(0x887A_0005_u32 as i32)); // DXGI_ERROR_DEVICE_REMOVED
+        assert!(!is_out_of_memory(0x887A_0006_u32 as i32)); // DXGI_ERROR_DEVICE_HUNG
+    }
+
+    /// A pipeline put off for want of memory is not waited for, by a draw or
+    /// by a caller that makes it now, and is not queued again before its time.
+    /// Once its time has come a draw queues it again, and what that build gives
+    /// is recorded (here: no host pipeline for no shaders).
+    #[test]
+    fn a_pipeline_put_off_for_memory_is_not_waited_for_and_is_asked_again_later() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.used.store(true, Ordering::Relaxed);
+        assert_eq!(drop_reason(&p), Some(super::super::DropReason::NotReady));
+        p.put_off(60_000, 1);
+        assert!(p.put_off_now());
+        assert_eq!(
+            drop_reason(&p),
+            Some(super::super::DropReason::OutOfMemoryRetry)
+        );
+        let began = Instant::now();
+        assert!(ready(&p).is_none());
+        assert!(!now(&p));
+        assert!(
+            began.elapsed() < Duration::from_millis(400),
+            "it was waited for"
+        );
+        assert_eq!(
+            p.queue_state.load(Ordering::Relaxed),
+            NOT_QUEUED,
+            "queued before its time"
+        );
+        p.retry_at.store(0, Ordering::Relaxed);
+        assert!(ready(&p).is_none(), "a retry is not waited for either");
+        assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        let started = Instant::now();
+        while p.made.get().is_none() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(!p.put_off_now());
+        assert_eq!(drop_reason(&p), Some(super::super::DropReason::Unsupported));
+    }
+
+    /// A pipeline on the list of those the compiler crashed on counts as such.
+    #[test]
+    fn a_pipeline_on_the_bad_list_is_counted_as_such() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "bad-pipeline-count-test".to_owned();
+        bad_keys(|keys| keys.insert(p.key.clone()));
+        p.make();
+        assert_eq!(drop_reason(&p), Some(super::super::DropReason::WarmBad));
     }
 }

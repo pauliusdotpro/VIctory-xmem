@@ -151,7 +151,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files, id },
+    );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -275,7 +279,14 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Never given to another file object, unlike its address or handle,
+    /// which a file opened after this one is closed can get ([`decoded`]'s
+    /// keys).
+    id: u64,
 }
+
+/// The next [`File::id`].
+static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 
 /// A file as the workers read it: the handle the title opened, and one for
 /// each worker, made from it when the worker first reads (the host does the
@@ -1288,6 +1299,296 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Decoded results of requests from files, kept to be copied again
+/// (`VICTORY_DSTORAGE_CACHE_MB`, MiB; unset or 0: none, as before). Turning
+/// the camera the title asks again for what it read moments ago, about 6,700
+/// requests a second; with 2048 MiB kept, 93 decodes a second remain, and
+/// frames of 100 ms or more fell from 103-115 to 58, the mean frame from 51
+/// to 45.4 ms (zocram4cc's measure, one run). From PastiiJay/klbf-lab
+/// ca67a9db, by way of PedroRBC's and zocram4cc's forks.
+///
+/// A result depends only on its key: the file (its id, never given to
+/// another file, unlike a handle or address), the bytes read from it (offset
+/// and source size: the file is opened sharing reading only, so nothing
+/// writes it while it is open), the destination size and the options (zlib,
+/// BCPack format; with both, the size between them, which can make the
+/// request fail). Kept only when the decode filled the whole destination:
+/// zlib and BCPack then wrote every byte, so nothing the destination held
+/// before is in it. Failed requests, short zlib streams and requests from
+/// memory are never kept; where the result goes (address or pages) and the
+/// request's status are handled as for any other request.
+///
+/// Two generations: a hit in the old one moves it to the new one, and when
+/// the new one holds half the budget the old one is dropped (roughly least
+/// recently used), so about the budget is held at most; one result is kept
+/// only up to 1/64 of it. Nothing else drops entries: a closed file's are
+/// never asked for again and age out. The lock is held for the maps alone:
+/// bytes are copied, and a dropped generation freed, outside it. Two
+/// workers decoding the same request at once each write their own
+/// destination, and the second keeps nothing new.
+mod decoded {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+    use super::{BCPACK, MEMORY_SOURCE, ZLIB};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(super) struct Key {
+        file: u64,
+        offset: u64,
+        source_size: u32,
+        /// Only with zlib then BCPack, the one case that uses it (0
+        /// otherwise).
+        intermediate_size: u32,
+        destination_size: u32,
+        options: u64,
+    }
+
+    type Generation = HashMap<Key, Arc<[u8]>>;
+
+    #[derive(Default)]
+    pub(super) struct Cache {
+        young: Generation,
+        old: Generation,
+        young_bytes: usize,
+    }
+
+    impl Cache {
+        /// What `key` holds, and the generation this drops (to be freed
+        /// outside the lock).
+        fn get(&mut self, key: &Key, budget: usize) -> (Option<Arc<[u8]>>, Option<Generation>) {
+            if let Some(b) = self.young.get(key) {
+                return (Some(b.clone()), None);
+            }
+            let Some(b) = self.old.remove(key) else {
+                return (None, None);
+            };
+            self.young_bytes += b.len();
+            self.young.insert(*key, b.clone());
+            (Some(b), self.roll(budget))
+        }
+
+        /// Keeps `bytes` for `key` unless it is kept already (an old entry
+        /// moves to the new generation instead); returns the generation
+        /// this drops.
+        fn put(&mut self, key: Key, bytes: &Arc<[u8]>, budget: usize) -> Option<Generation> {
+            if self.young.contains_key(&key) {
+                return None;
+            }
+            let b = self.old.remove(&key).unwrap_or_else(|| bytes.clone());
+            self.young_bytes += b.len();
+            self.young.insert(key, b);
+            self.roll(budget)
+        }
+
+        /// The new generation full: it becomes the old one, and the old one
+        /// goes.
+        fn roll(&mut self, budget: usize) -> Option<Generation> {
+            if self.young_bytes < budget / 2 {
+                return None;
+            }
+            self.young_bytes = 0;
+            let young = std::mem::take(&mut self.young);
+            Some(std::mem::replace(&mut self.old, young))
+        }
+    }
+
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+    fn lock() -> MutexGuard<'static, Option<Cache>> {
+        CACHE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Tests keep results on their own thread only, so the other tests run
+    // as without.
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Bytes kept at most; 0: none.
+    fn budget() -> usize {
+        #[cfg(test)]
+        if let Some(budget) = BUDGET.get() {
+            return budget;
+        }
+        static MB: OnceLock<usize> = OnceLock::new();
+        let mb = *MB.get_or_init(|| {
+            let mb = std::env::var("VICTORY_DSTORAGE_CACHE_MB")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            if mb != 0 {
+                tracing::info!(
+                    mb,
+                    "dstorage: decoded results kept (VICTORY_DSTORAGE_CACHE_MB)"
+                );
+            }
+            mb
+        });
+        mb.saturating_mul(1 << 20)
+    }
+
+    /// The request's key, if its result may be kept (from a file, inflated
+    /// or unpacked, not too large). `execute` has checked its options.
+    pub(super) fn key(r: &super::Request) -> Option<Key> {
+        let budget = budget();
+        if budget == 0
+            || r.options & MEMORY_SOURCE != 0
+            || r.options & (ZLIB | BCPACK) == 0
+            || r.source.is_null()
+            || r.destination_size as usize > budget / 64
+        {
+            return None;
+        }
+        let both = r.options & ZLIB != 0 && r.options & BCPACK != 0;
+        // SAFETY: a file object we created; the title keeps it open while
+        // its requests run.
+        let file = unsafe { &*r.source.cast::<super::Instance<super::File>>() }
+            .state
+            .id;
+        Some(Key {
+            file,
+            offset: r.offset,
+            source_size: r.source_size,
+            intermediate_size: if both { r.intermediate_size } else { 0 },
+            destination_size: r.destination_size,
+            options: r.options,
+        })
+    }
+
+    pub(super) fn get(key: &Key) -> Option<Arc<[u8]>> {
+        let budget = budget();
+        let (bytes, dropped) = match lock().as_mut() {
+            Some(cache) => cache.get(key, budget),
+            None => (None, None),
+        };
+        drop(dropped);
+        if bytes.is_some() {
+            count(true);
+        }
+        bytes
+    }
+
+    /// Keeps a whole decoded destination.
+    pub(super) fn put(key: Key, bytes: &[u8]) {
+        count(false);
+        let budget = budget();
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let dropped = lock()
+            .get_or_insert_with(Cache::default)
+            .put(key, &bytes, budget);
+        drop(dropped);
+    }
+
+    /// Hits and decodes, a line every 10 s.
+    fn count(hit: bool) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        N[usize::from(hit)].fetch_add(1, Relaxed);
+        if let Ok(mut last) = LAST.try_lock() {
+            let since = *last.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed().as_secs() >= 10 {
+                let s = since.elapsed().as_secs_f64();
+                *last = Some(std::time::Instant::now());
+                let (miss, hit) = (N[0].swap(0, Relaxed), N[1].swap(0, Relaxed));
+                tracing::info!(
+                    "dstorage decoded results kept (VICTORY_DSTORAGE_CACHE_MB): {:.0} copied from them a second, {:.0} decoded",
+                    hit as f64 / s,
+                    miss as f64 / s
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn k(offset: u64) -> Key {
+            Key {
+                file: 1,
+                offset,
+                source_size: 10,
+                intermediate_size: 0,
+                destination_size: 4,
+                options: 1,
+            }
+        }
+
+        fn put(c: &mut Cache, key: Key, bytes: &[u8], budget: usize) {
+            c.put(key, &Arc::from(bytes), budget);
+        }
+
+        fn get(c: &mut Cache, key: &Key, budget: usize) -> Option<Arc<[u8]>> {
+            c.get(key, budget).0
+        }
+
+        #[test]
+        fn two_generations_and_budget() {
+            let mut c = Cache::default();
+            // Budget 16 bytes: the new generation rolls at 8.
+            put(&mut c, k(0), &[1; 4], 16);
+            assert_eq!(&*get(&mut c, &k(0), 16).unwrap(), &[1; 4]);
+            put(&mut c, k(1), &[2; 4], 16); // 8 bytes: rolls, both now old
+            assert!(c.young.is_empty() && c.old.len() == 2);
+            // A hit in the old one moves it back to the new one.
+            assert_eq!(&*get(&mut c, &k(1), 16).unwrap(), &[2; 4]);
+            assert!(c.young.contains_key(&k(1)) && !c.old.contains_key(&k(1)));
+            put(&mut c, k(2), &[3; 4], 16); // rolls again: k(0), never hit, is gone
+            assert!(get(&mut c, &k(0), 16).is_none());
+            assert!(get(&mut c, &k(1), 16).is_some() && get(&mut c, &k(2), 16).is_some());
+        }
+
+        #[test]
+        fn what_is_held_stays_within_the_budget() {
+            let mut c = Cache::default();
+            for n in 0..1000 {
+                put(&mut c, k(n), &[n as u8; 4], 64);
+                let held: usize = c
+                    .young
+                    .values()
+                    .chain(c.old.values())
+                    .map(|b| b.len())
+                    .sum();
+                assert!(held <= 64, "{held} bytes held");
+            }
+            // The latest are there, the earliest gone.
+            assert_eq!(&*get(&mut c, &k(999), 64).unwrap(), &[999u32 as u8; 4]);
+            assert!(get(&mut c, &k(0), 64).is_none());
+        }
+
+        #[test]
+        fn kept_again_keeps_the_first_and_any_field_differing_misses() {
+            let mut c = Cache::default();
+            put(&mut c, k(0), &[1; 4], 1 << 20);
+            put(&mut c, k(0), &[2; 4], 1 << 20);
+            assert_eq!(&*get(&mut c, &k(0), 1 << 20).unwrap(), &[1; 4]);
+            let differing = [
+                Key { file: 2, ..k(0) },
+                k(1),
+                Key {
+                    source_size: 11,
+                    ..k(0)
+                },
+                Key {
+                    intermediate_size: 1,
+                    ..k(0)
+                },
+                Key {
+                    destination_size: 5,
+                    ..k(0)
+                },
+                Key { options: 3, ..k(0) },
+            ];
+            for key in differing {
+                assert!(get(&mut c, &key, 1 << 20).is_none(), "{key:?}");
+            }
+        }
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -1321,6 +1622,18 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    // Decoded before: copied from what was kept, nothing read or decoded.
+    let key = decoded::key(request);
+    if let Some(key) = key
+        && let Some(bytes) = decoded::get(&key)
+        && bytes.len() == size
+    {
+        return into_destination(request, size, |out| {
+            out.copy_from_slice(&bytes);
+            Ok(size)
+        })
+        .map_err(|hr| fail(hr, "copying a kept result"));
+    }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
@@ -1336,11 +1649,21 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        }?;
+        // Only a whole destination: a short zlib stream leaves the rest as
+        // it was, which a copy would not.
+        if let Some(key) = key
+            && n == size
+        {
+            decoded::put(key, out);
+        }
+        Ok(n)
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -2333,5 +2656,131 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    /// Runs `f` with decoded results kept (64 MiB) for this thread's
+    /// requests; `execute` is called here, not by the workers.
+    fn keeping(f: impl FnOnce()) {
+        decoded::BUDGET.set(Some(64 << 20));
+        f();
+        decoded::BUDGET.set(None);
+    }
+
+    #[test]
+    fn a_decoded_result_is_kept_and_copied_again() {
+        let plain = pattern(100_000);
+        let packed = compress_zlib(&plain);
+        let (_dir, file) = file_with(&packed);
+        keeping(|| {
+            let mut first = vec![0u8; plain.len()];
+            let r = request(
+                ZLIB,
+                first.as_mut_ptr().cast(),
+                plain.len(),
+                file,
+                0,
+                packed.len(),
+            );
+            let key = decoded::key(&r).unwrap();
+            assert!(decoded::get(&key).is_none());
+            assert_eq!(execute(&r), Ok(()));
+            assert_eq!(first, plain);
+            assert_eq!(&*decoded::get(&key).unwrap(), &plain[..]);
+            let mut again = vec![0xAAu8; plain.len()];
+            let r = Request {
+                destination: again.as_mut_ptr().cast(),
+                ..r
+            };
+            assert_eq!(execute(&r), Ok(()));
+            assert_eq!(again, plain);
+        });
+    }
+
+    #[test]
+    fn a_kept_result_goes_only_to_the_same_request() {
+        let plain = pattern(4096);
+        let packed = compress_zlib(&plain);
+        // Twice, so a request at another offset or reading one byte more
+        // decodes the same.
+        let (dir, file) = file_with(&[packed.clone(), packed.clone()].concat());
+        let other_file = open(&dir.path().join("data.bin"));
+        keeping(|| {
+            let mut out = vec![0u8; plain.len()];
+            let r = request(
+                ZLIB,
+                out.as_mut_ptr().cast(),
+                plain.len(),
+                file,
+                0,
+                packed.len(),
+            );
+            // Something else planted under its key: what it gets is that,
+            // so it comes from what is kept.
+            let planted = vec![0x5Au8; plain.len()];
+            let kept = decoded::key(&r).unwrap();
+            decoded::put(kept, &planted);
+            assert_eq!(execute(&r), Ok(()));
+            assert_eq!(out, planted);
+            let differing = [
+                Request {
+                    source: other_file,
+                    ..r
+                },
+                Request {
+                    offset: packed.len() as u64,
+                    ..r
+                },
+                Request {
+                    source_size: r.source_size + 1,
+                    ..r
+                },
+                Request {
+                    destination_size: r.destination_size + 16,
+                    ..r
+                },
+            ];
+            for r in differing {
+                let mut out = vec![0u8; r.destination_size as usize];
+                let r = Request {
+                    destination: out.as_mut_ptr().cast(),
+                    ..r
+                };
+                assert_ne!(decoded::key(&r), Some(kept));
+                assert_eq!(execute(&r), Ok(()));
+                assert_eq!(&out[..plain.len()], &plain[..], "{:?}", decoded::key(&r));
+            }
+        });
+    }
+
+    #[test]
+    fn failures_short_streams_and_memory_sources_are_not_kept() {
+        let plain = pattern(4096);
+        let packed = compress_zlib(&plain);
+        let (_dir, file) = file_with(&packed);
+        keeping(|| {
+            let mut out = vec![0u8; plain.len() + 16];
+            let at = out.as_mut_ptr().cast();
+            // Cut short: fails, and fails again.
+            let cut = request(ZLIB, at, plain.len(), file, 0, packed.len() / 2);
+            for _ in 0..2 {
+                assert_eq!(execute(&cut), Err(INVALID_DATA));
+                assert!(decoded::get(&decoded::key(&cut).unwrap()).is_none());
+            }
+            // A stream shorter than its destination passes, unkept.
+            let short = request(ZLIB, at, plain.len() + 16, file, 0, packed.len());
+            assert_eq!(execute(&short), Ok(()));
+            assert!(decoded::get(&decoded::key(&short).unwrap()).is_none());
+            // Nor raw reads or requests from memory.
+            assert!(decoded::key(&request(0, at, 16, file, 0, 16)).is_none());
+            let memory = request(
+                ZLIB | MEMORY_SOURCE,
+                at,
+                plain.len(),
+                packed.as_ptr().cast(),
+                0,
+                packed.len(),
+            );
+            assert!(decoded::key(&memory).is_none());
+        });
     }
 }

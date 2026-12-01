@@ -611,6 +611,116 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Why a draw or dispatch was dropped, counted in every build ([`count_drop`],
+/// [`drop_counts`]); the diagnostics build names each pipeline as well
+/// ([`note_drop`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum DropReason {
+    /// One of its shaders does not translate.
+    Untranslated,
+    /// The host refused the root signature.
+    RootSignature,
+    /// The host refused the pipeline.
+    Pipeline,
+    /// The host refused it for want of memory; it is asked for again later.
+    OutOfMemoryRetry,
+    /// On the list of those the driver's compiler crashed on (`warm-bad.txt`).
+    WarmBad,
+    /// Still being made when the frame's wait for pipelines ran out.
+    NotReady,
+    /// Stages or state we make no host pipeline for, or a pipeline of another
+    /// kind than the draw.
+    Unsupported,
+    /// A descriptor table of the draw found no free slots.
+    NoTableSlots,
+    /// Anything else: no pipeline set, the structure builder off, a draw the
+    /// host pipeline was there for but that could not be bound.
+    Other,
+}
+
+/// The names [`drop_counts`] gives the reasons, in their order.
+const DROP_NAMES: [&str; 9] = [
+    "untranslated",
+    "root_signature_refused",
+    "pipeline_refused",
+    "out_of_memory_retry",
+    "warm_bad",
+    "not_ready",
+    "unsupported",
+    "no_table_slots",
+    "other",
+];
+
+/// Draws and dispatches dropped since the last [`drop_counts`], by reason.
+static DROP_COUNTS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+#[cfg(windows)]
+thread_local! {
+    /// What the drawing code found wrong with a draw of the pipeline (as a
+    /// number) whose host pipeline was there: [`count_drop`] takes it.
+    static DROP_HINT: std::cell::Cell<(usize, DropReason)> =
+        const { std::cell::Cell::new((0, DropReason::Other)) };
+}
+
+/// A draw of `this` is dropped for `why` although its host pipeline is there
+/// (no free table slots, another kind of pipeline): [`count_drop`] of the same
+/// pipeline on this thread counts it so.
+#[cfg(windows)]
+pub(crate) fn hint_drop(this: This, why: DropReason) {
+    DROP_HINT.set((this as usize, why));
+}
+
+/// Counts a draw or dispatch of `this` dropped, by why its host pipeline is
+/// not there ([`make::drop_reason`]), or else by [`hint_drop`]. A few loads
+/// and one relaxed add.
+#[cfg(windows)]
+pub(crate) fn count_drop(this: This) {
+    let (hinted, hint) = DROP_HINT.replace((0, DropReason::Other));
+    let why = if this.is_null() {
+        DropReason::Other
+    } else {
+        let p = pipeline(this);
+        let pending = match &p.native {
+            None => Some(&p.host),
+            Some(n) => match n.made.get() {
+                Some((_, Ok(pending))) => Some(pending),
+                // Its state has no host equivalent.
+                Some((_, Err(_))) => {
+                    count_drop_as(DropReason::Unsupported);
+                    return;
+                }
+                None => None,
+            },
+        };
+        pending
+            .and_then(|pending| make::drop_reason(pending))
+            .unwrap_or(if hinted == this as usize {
+                hint
+            } else {
+                DropReason::Other
+            })
+    };
+    count_drop_as(why);
+}
+
+/// Counts a draw or dispatch dropped for `why`.
+pub(crate) fn count_drop_as(why: DropReason) {
+    DROP_COUNTS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The draws and dispatches dropped since the last call, by reason (names as
+/// in [`DROP_NAMES`]); the counts start again from 0.
+pub(crate) fn drop_counts() -> [(&'static str, u64); 9] {
+    std::array::from_fn(|i| {
+        (
+            DROP_NAMES[i],
+            DROP_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed),
+        )
+    })
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -1048,6 +1158,27 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// The counts of dropped draws come back by name and start again at 0.
+    #[test]
+    fn drop_counts_are_taken_by_reason_and_start_again() {
+        assert_eq!(DROP_NAMES[DropReason::NotReady as usize], "not_ready");
+        assert_eq!(
+            DROP_NAMES[DropReason::NoTableSlots as usize],
+            "no_table_slots"
+        );
+        assert_eq!(DROP_NAMES[DropReason::Other as usize], "other");
+        count_drop_as(DropReason::NotReady);
+        count_drop_as(DropReason::NotReady);
+        count_drop_as(DropReason::OutOfMemoryRetry);
+        let counts = drop_counts();
+        assert_eq!(counts[DropReason::NotReady as usize], ("not_ready", 2));
+        assert_eq!(
+            counts[DropReason::OutOfMemoryRetry as usize],
+            ("out_of_memory_retry", 1)
+        );
+        assert!(drop_counts().iter().all(|&(_, n)| n == 0));
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)

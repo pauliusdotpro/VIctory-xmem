@@ -90,6 +90,18 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // Frame generation (`VICTORY_FRAMEGEN=1`) is fed by the host's
+        // upscaler serving the title's own: the PC build answers it in any
+        // profile, without the 4K patch. `VICTORY_FFX_HOST=1`: the host's
+        // upscaler alone. (Claude Opus 5.5, CGBJ-065, from chapter-xen.)
+        let asked = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        if (asked("VICTORY_FRAMEGEN") || asked("VICTORY_FFX_HOST"))
+            && let Some(dir) = cfg.fidelityfx_dir.as_deref()
+        {
+            if let Err(e) = victory_hle::modules::fidelityfx::use_host_dir(dir) {
+                tracing::warn!(error = %e, "frame generation: the PC upscaler did not load; the title's own runs");
+            }
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes

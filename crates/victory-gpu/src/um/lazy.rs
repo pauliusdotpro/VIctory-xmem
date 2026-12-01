@@ -191,6 +191,8 @@ pub(crate) fn want_onward(at: usize) {
     if at >= SPACE.1 {
         return;
     }
+    // A root view the card reads at each use.
+    super::residency::heat_root(at);
     let (word, bit) = ((at >> 16) / 64, 1u64 << ((at >> 16) % 64));
     if ONWARD[word].load(Ordering::Relaxed) & bit != 0 {
         return;
@@ -280,6 +282,16 @@ pub(crate) fn pending(at: usize) -> bool {
 pub(super) fn untouched_seen(at: usize) -> Option<bool> {
     let e = entry(at);
     (e & (BOUND | EAGER | REAL | KEPT | ZAPPED) == BOUND).then_some(e & SEEN != 0)
+}
+
+/// Whether no page of `[at, at + len)` is lazily bound and still hidden
+/// from the card ([`want`] shows them; a showing can fail).
+pub(crate) fn all_seen(at: usize, len: usize) -> bool {
+    if !touches(at, len) {
+        return true;
+    }
+    let end = at.saturating_add(len).min(SPACE.1);
+    (at >> 16..end.div_ceil(K64)).all(|page| entry(page << 16) & (BOUND | EAGER | SEEN) != BOUND)
 }
 
 pub(crate) fn touches(at: usize, len: usize) -> bool {
@@ -556,6 +568,45 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
     Some(ok)
 }
 
+/// Whether [`bind`] of the same arguments would change nothing: every page of
+/// `[at, at + len)` is bound to pool `id` from byte `offset` on, page after
+/// page, and shown to the card as a new binding would leave it (shown, or
+/// hidden in a CPU-only reservation and not wanted).
+pub fn shows(id: u32, offset: u64, len: usize, at: usize) -> bool {
+    if !aligned(at, len)
+        || offset as usize & (K64 - 1) != 0
+        || id as usize >= POOLS
+        || !ACTIVE.load(Ordering::Relaxed)
+    {
+        return false;
+    }
+    let first = at >> 16;
+    let mut hidden = false;
+    for k in 0..len >> 16 {
+        let e = TABLE[first + k].load(Ordering::Acquire);
+        if e & (BOUND | EAGER) != BOUND
+            || (e >> POOL) as usize & (POOLS - 1) != id as usize
+            || e >> INDEX != (offset >> 16) + k as u64
+        {
+            return false;
+        }
+        if e & SEEN == 0 {
+            if wanted(first + k) {
+                return false;
+            }
+            hidden = true;
+        }
+    }
+    !hidden
+        || get().is_some_and(|um| {
+            um.state()
+                .cpu_spans
+                .range(..=at)
+                .next_back()
+                .is_some_and(|(&base, &bytes)| base.saturating_add(bytes) >= at + len)
+        })
+}
+
 pub fn unbind(at: usize, len: usize) -> Option<bool> {
     if !aligned(at, len) {
         return None;
@@ -788,6 +839,12 @@ fn image() -> (usize, usize) {
         };
         (base, base + size)
     })
+}
+
+/// Whether the instruction at `rip` is ours (in the program's image).
+pub(crate) fn ours(rip: usize) -> bool {
+    let (base, end) = image();
+    (base..end).contains(&rip)
 }
 
 pub(crate) fn touched(rip: usize) {
